@@ -190,8 +190,8 @@
       case "/api/frontend": st.frontend = b.name; return { ok: true };
       case "/api/system": return { version: "0.3", kernel: "6.17.9-arch1-1", hostname: "foxhaven", gpu: "NVIDIA GeForce RTX 2060",
         driver: "NVIDIA 590.48", gpuMode: "full", bc250: false, ip: st.wifi.ip, timezone: st.tz, diskFreeGB: 412, diskTotalGB: 931, uptimeH: 3.4,
-        frontend: st.frontend === "foxhaven" ? "foxhaven" : st.frontend === "steam" ? "steam -gamepadui" : st.frontend,
-        kernelChoice: st.kernelChoice, kernelAuto: false, rebootPending: st.rebootPending, live: false, lastUpdate: st.lastUpdate, backupKernel: false };
+        live: location.hash === "#live", frontend: st.frontend === "foxhaven" ? "foxhaven" : st.frontend === "steam" ? "steam -gamepadui" : st.frontend,
+        kernelChoice: st.kernelChoice, kernelAuto: false, rebootPending: st.rebootPending, lastUpdate: st.lastUpdate, backupKernel: false };
       case "/api/timezones": return { zones: ZONES };
       case "/api/timezone": st.tz = b.tz; return { ok: true };
       case "/api/update":
@@ -271,6 +271,19 @@
       case "/api/apps/discord":
         if (b.install) { st.update = { running: true, rc: null, log: [], step: 0, discord: true }; return { ok: true }; }
         st.discord = false; return { ok: true };
+      case "/api/install/disks": return { live: true, online: true, timezone: "America/Chicago", disks: [
+        { path: "/dev/nvme0n1", model: "Samsung SSD 980 1TB", sizeGB: 932, tran: "NVME", removable: false, fs: ["ntfs", "vfat"], labels: [], windows: true, ok: true, reason: "" },
+        { path: "/dev/sdb", model: "Crucial MX500", sizeGB: 466, tran: "SATA", removable: false, fs: [], labels: [], windows: false, ok: true, reason: "" },
+        { path: "/dev/sda", model: "SanDisk Ultra", sizeGB: 29, tran: "USB", removable: true, fs: ["iso9660"], labels: ["COUCHOS"], windows: false, ok: false, reason: "CouchOS is running from this USB stick" }] };
+      case "/api/install":
+        if (!b.password || b.password.length < 4) throw new Error("The maintenance password needs at least 4 characters.");
+        st.install = { start: Date.now(), disk: b.disk }; return { ok: true };
+      case "/api/install/job": {
+        const steps = ["Checking the internet connection", "Graphics hardware", "Partitioning " + ((st.install || {}).disk || ""), "Installing packages", "Copying CouchOS files", "Configuring system", "Done. Remove the USB stick and reboot"];
+        const i = st.install ? Math.min(steps.length - 1, Math.floor((Date.now() - st.install.start) / 1500)) : 0;
+        const done = i === steps.length - 1;
+        return { running: !done, rc: done ? 0 : null, phase: steps[i], log: steps.slice(0, i + 1).map((x) => "==> " + x) };
+      }
       case "/api/power": return { ok: true };
       case "/api/idle":
         if ("dim" in b) window.DEMO_CONFIG.idleDim = b.dim;

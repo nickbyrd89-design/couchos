@@ -271,8 +271,15 @@ Maintenance shell: **Ctrl+Alt+F2**, log in as `root` (no password on the live US
 
 ## Install to disk (from the live USB)
 
-The other way to get CouchOS onto a drive. Use it for older NVIDIA cards, or to choose the
-disk, backup size, hostname and time zone during the install. From the maintenance shell:
+**With the controller:** on the live USB, go to **Settings → System → Install CouchOS to a
+drive** (a reminder pops up when the live system starts). Pick the drive (the USB stick itself,
+drives in use and drives under 40 GB are refused; Windows drives are flagged), the backup space
+and time zone, set a maintenance password with the on-screen keyboard, and confirm the erase.
+Progress shows like a system update; then restart and take the USB stick out. Wi-Fi set up on
+the live USB carries over. Needs an internet connection (it downloads the latest packages).
+
+**From the maintenance shell** (same installer, asks its questions in text; also lets you set
+the hostname):
 
 ```bash
 couch-install

@@ -5,6 +5,8 @@
 #   update [--add <app>]   safe full system update (see below); --add also installs an
 #                          allowlisted app from the Arch repos as part of it (never a partial update)
 #   app remove <app>       uninstall an allowlisted app
+#   install <disk> <GB> <tz>   live USB only: install CouchOS to a whole drive (ERASES it);
+#                          the maintenance password's hash ($6$…) comes on stdin
 #   timezone <Area/City>
 #   profile <performance|balanced|power-saver>
 #   kernel <main|backup>   which kernel the console starts with
@@ -165,6 +167,30 @@ print(1 if s and time.time() - s[0]["created"] < 7 * 86400 else 0)' 2>/dev/null)
     rm -f "$STATE_DIR/kernel-auto"
     mkdir -p "$STATE_DIR"; echo "$choice" > "$STATE_DIR/kernel-choice"
     ;;
+  install)
+    [[ -d "${COUCH_LIVE_MARK:-/run/archiso}" ]] || { echo "installing only works from the live USB"; exit 2; }
+    disk="${2:-}"; gb="${3:-}"; tz="${4:-}"
+    [[ "$disk" =~ ^/dev/(sd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+|vd[a-z]+|hd[a-z]+)$ && -b "$disk" ]] \
+      || { echo "not a whole drive: $disk"; exit 2; }
+    [[ "$(lsblk -dno TYPE "$disk")" == disk ]] || { echo "not a whole drive: $disk"; exit 2; }
+    bootdev="$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)"
+    [[ -n "$bootdev" && "$disk" == "/dev/$(lsblk -no PKNAME "$bootdev" | head -1)" ]] \
+      && { echo "that's the USB stick CouchOS is running from"; exit 2; }
+    if lsblk -nro MOUNTPOINTS "$disk" | grep -q .; then echo "$disk is in use (something on it is mounted)"; exit 2; fi
+    (( $(lsblk -bdno SIZE "$disk") >= 40 * 1024 ** 3 )) || { echo "$disk is smaller than 40 GB"; exit 2; }
+    [[ "$gb" =~ ^[0-9]{1,3}$ ]] && (( gb >= 5 )) || { echo "backup space: a whole number of GB, at least 5"; exit 2; }
+    [[ "$tz" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ && -f "/usr/share/zoneinfo/$tz" ]] || { echo "bad timezone"; exit 2; }
+    IFS= read -r -t 5 hash || true
+    [[ "$hash" =~ ^\$6\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}$ ]] || { echo "bad password hash"; exit 2; }
+    ILOG="${COUCH_INSTALL_LOG:-/var/log/couchos-install.log}"
+    exec >>"$ILOG" 2>&1
+    echo "== Install started $(date) on $disk =="
+    COUCH_GUIDED=1 COUCH_DISK="$disk" COUCH_BACKUP_GB="$gb" COUCH_TZ="$tz" COUCH_ROOT_HASH="$hash" \
+      /usr/local/bin/couch-install
+    rc=$?
+    echo "== Install finished rc=$rc =="
+    exit "$rc"
+    ;;
   app)
     [[ "${2:-}" == remove ]] && app_ok "${3:-}" || { echo "bad app command"; exit 2; }
     pacman -Q "$3" >/dev/null 2>&1 || { echo "$3 isn't installed"; exit 0; }
@@ -189,7 +215,7 @@ print(1 if s and time.time() - s[0]["created"] < 7 * 86400 else 0)' 2>/dev/null)
     esac
     ;;
   *)
-    echo "usage: couch-admin update [--add discord] | app remove discord | timezone <Area/City> | profile <performance|balanced|power-saver> | kernel <main|backup> | backup ..." >&2
+    echo "usage: couch-admin update [--add discord] | app remove discord | install DISK GB TZ | timezone <Area/City> | profile <performance|balanced|power-saver> | kernel <main|backup> | backup ..." >&2
     exit 2
     ;;
 esac

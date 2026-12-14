@@ -569,7 +569,8 @@
       if (s.rebootPending) h += row("rb", "Restart to finish updating", "", () => ACTIONS.sys("reboot"),
         { danger: true, sub: "A new kernel, driver or graphics update is waiting" });
       if (s.live) {
-        h += row("upd", "Updates", "Install to disk first", null);
+        h += row("install", "Install CouchOS to a drive", "", () => installWizard(),
+          { sub: "You're running from the USB stick. Installing gives you updates, backups and saved games" });
       } else {
         const u = S.updates || {};
         const val = u.checking ? "Checking…" : u.error ? "Couldn't check" : u.count ? `${u.count} available` : u.time ? "Up to date" : "Not checked yet";
@@ -604,7 +605,7 @@
       const day = (t) => new Date(t * 1000).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
       const age = (t) => { const d = Math.floor((Date.now() / 1000 - t) / 86400); return d === 0 ? "today" : d === 1 ? "yesterday" : `${d} days ago`; };
       let h = `<h3>SYSTEM BACKUPS</h3>`;
-      if (b.live) return h + `<div class="note">Backups start once CouchOS is installed to disk.</div>`;
+      if (b.live) return h + `<div class="note">Backups start once CouchOS is installed to a drive (Settings → System → Install CouchOS to a drive).</div>`;
       h += `<div class="note">The system, drivers and CouchOS settings (players, names, library history). Games and saves aren't included; they can be downloaded again.</div>`;
       if (!b.ready) {
         return h + row("setup", "Set up backup space", "20 GB", async () => {
@@ -753,12 +754,13 @@
     tick();
   }
 
-  async function pickTimezone() {
+  async function pickTimezone(onPick) {
     const zones = (await api("/api/timezones")).zones || [];
     const regions = [...new Set(zones.map((z) => z.split("/")[0]))];
     choose("Region", regions.map((r) => ({ label: r.replace(/_/g, " "), value: r })), (region) => {
       const cities = zones.filter((z) => z.startsWith(region + "/"));
       choose(region.replace(/_/g, " "), cities.map((z) => ({ label: z.slice(region.length + 1).replace(/_/g, " "), value: z })), async (tz) => {
+        if (onPick) return onPick(tz);
         try { await api("/api/timezone", { tz }); toast(`Time zone set to ${tz}.`); } catch (e) { toast(e.message, 5000); }
         rerenderPane();
       });
@@ -821,6 +823,101 @@
       }
       S.updates = ok ? { time: Date.now() / 1000, count: 0 } : null;
       if (ok && opts.path) refreshLibraryView();
+    };
+    tick();
+  }
+
+  // ------------------------------------------------------------------ install from the live USB
+  async function installWizard() {
+    let info;
+    try { info = await api("/api/install/disks"); } catch (e) { return toast(e.message, 5000); }
+    if (!info.online) {
+      return choose("Connect to the internet first", [
+        { label: "Open network settings", value: "net" }, { label: "Cancel", value: null }],
+        () => { S.cat = "network"; show("settings"); },
+        { note: "Installing downloads the latest packages (about 3 GB), so CouchOS needs a connection. Wi-Fi you set up now carries over to the installed system." });
+    }
+    const usable = info.disks.filter((d) => d.ok);
+    const label = (d) => `${d.model} · ${d.sizeGB} GB${d.tran ? " · " + d.tran : ""}`;
+    const opts = info.disks.map((d) => ({ label: label(d), value: d,
+      hint: !d.ok ? d.reason : d.windows ? "has Windows on it: it would be erased"
+        : d.fs.length ? `has data on it (${d.fs.join(", ")}): it would be erased` : "empty" }));
+    opts.push({ label: "Cancel", value: null });
+    choose("Install CouchOS to…", opts, (d) => {
+      if (!d.ok) return toast(d.reason, 5000);
+      const plan = { disk: d, backupGb: 20, tz: info.timezone };
+      pickBackup(plan);
+    }, { note: usable.length
+      ? "Pick the drive the console will start from. The whole drive is used: everything on it is erased."
+      : "No drive can take CouchOS: it needs one of at least 40 GB that isn't the USB stick." });
+  }
+
+  function pickBackup(plan) {
+    choose("Space for system backups", [10, 20, 30, 50].map((gb) => ({ label: `${gb} GB`, value: gb,
+      hint: gb === 20 ? "recommended: keeps at least two working versions" : gb === 10 ? "tight: fewer older versions" : "" })),
+      (gb) => { plan.backupGb = gb; pickInstallTz(plan); },
+      { focusValue: 20, note: `Set aside on ${plan.disk.model} so CouchOS can roll itself back if an update ever breaks something. You can change it later in Settings → Backups.` });
+  }
+
+  function pickInstallTz(plan) {
+    choose("Time zone", [
+      { label: `Keep ${plan.tz.replace(/_/g, " ")}`, value: "keep" },
+      { label: "Choose another", value: "pick" }], (v) => {
+      if (v === "pick") return pickTimezone((tz) => { plan.tz = tz; askInstallPassword(plan); });
+      askInstallPassword(plan);
+    });
+  }
+
+  function askInstallPassword(plan, retry) {
+    keyboard("Maintenance password", "", { secret: true }, (pw1) => {
+      if ((pw1 || "").length < 4) { toast("Use at least 4 characters.", 4000); return askInstallPassword(plan, true); }
+      keyboard("Type it again", "", { secret: true }, (pw2) => {
+        if (pw1 !== pw2) { toast("Those didn't match. Let's try again.", 4000); return askInstallPassword(plan, true); }
+        plan.password = pw1;
+        confirmInstall(plan);
+      });
+    });
+    if (!retry) toast("Only needed for the repair shell (Ctrl+Alt+F2). Write it down somewhere safe.", 6000);
+  }
+
+  function confirmInstall(plan) {
+    const d = plan.disk;
+    const what = d.windows ? "Windows and everything else on it" : d.fs.length ? "everything on it" : "the drive";
+    choose(`Erase ${d.model}?`, [
+      { label: "Don't install", value: null },
+      { label: `Erase ${d.sizeGB} GB drive and install`, value: "go" }],
+      () => runInstall(plan),
+      { focusValue: null, note: `${label2(d)}: ${what} will be erased and CouchOS installed with ${plan.backupGb} GB of backup space, time zone ${plan.tz}. This takes 10 to 30 minutes and can't be undone.` });
+  }
+  const label2 = (d) => `${d.model} (${d.sizeGB} GB${d.tran ? ", " + d.tran : ""})`;
+
+  async function runInstall(plan) {
+    try {
+      await api("/api/install", { disk: plan.disk.path, backupGb: plan.backupGb, tz: plan.tz, password: plan.password });
+    } catch (e) { return toast(e.message, 7000); }
+    plan.password = "";
+    $("#progTitle").textContent = "INSTALLING COUCHOS";
+    $("#progPhase").textContent = "Starting…";
+    $("#progClose").textContent = "Hide (keeps running)";
+    $("#progRestart").hidden = true;
+    openModal("progress");
+    const tick = async () => {
+      let j;
+      try { j = await api("/api/install/job"); } catch { return setTimeout(tick, 3000); }
+      $("#progLog").textContent = (j.log || []).join("\n");
+      if (j.running) { $("#progPhase").textContent = j.phase ? `${j.phase}…` : "Working…"; return setTimeout(tick, 2500); }
+      if (!S.modals.some((m) => m.id === "progress")) openModal("progress");
+      const ok = j.rc === 0;
+      $("#progTitle").textContent = ok ? "COUCHOS IS INSTALLED" : "INSTALL DIDN'T FINISH";
+      $("#progPhase").textContent = ok
+        ? "Restart, and take out the USB stick while the screen is dark. CouchOS then starts from the drive."
+        : "The last lines below say what went wrong. You can fix it and try again; the drive may need installing again from the start.";
+      $("#progClose").textContent = ok ? "Later" : "Close";
+      if (ok) {
+        const r = $("#progRestart");
+        r.hidden = false; r.dataset.arg = fn(() => ACTIONS.sys("reboot"));
+        focus(r);
+      }
     };
     tick();
   }
@@ -1406,6 +1503,10 @@
     await pollStatus(); setInterval(pollStatus, 2000);
     await pollPlayers(); setInterval(() => { if (topModal() !== "playersScreen") pollPlayers(); }, 2500);
     // A gentle nudge when updates are waiting (checked in the background; never installed automatically)
+    // Running from the USB stick: point at the installer once
+    setTimeout(async () => {
+      try { if ((await api("/api/system")).live) toast("Running from the USB stick. To install: Settings → System → Install CouchOS to a drive", 8000); } catch { /* fine */ }
+    }, 3000);
     setTimeout(async () => {
       try { S.updates = await api("/api/updates"); } catch { return; }
       if (S.updates && S.updates.count) toast(`${S.updates.count} system updates available · Settings → System`, 5000);
