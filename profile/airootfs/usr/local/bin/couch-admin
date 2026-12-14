@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# The only thing the console user may run as root (see /etc/sudoers.d/couchos).
+# Every argument is validated; nothing else is accepted.
+#
+#   update [--add <app>]   safe full system update (see below); --add also installs an
+#                          allowlisted app from the Arch repos as part of it (never a partial update)
+#   app remove <app>       uninstall an allowlisted app
+#   timezone <Area/City>
+#   profile <performance|balanced|power-saver>
+#   kernel <main|backup>   which kernel the console starts with
+#   backup now | restore <id|newest|proven> | pin <id> | unpin <id> | delete <id>
+#          | size <GB> | auto <on|off>
+set -uo pipefail
+# Test hooks (COUCH_*) are ignored when run through sudo: sudo already resets the
+# environment, and this makes sure no override can ever reach the root side.
+if [[ -n "${SUDO_USER:-}" ]]; then
+  for v in $(compgen -v COUCH_); do unset "$v"; done
+fi
+export PATH="${COUCH_TEST_PATH:-/usr/bin:/bin:/usr/local/bin}"
+export LC_ALL=C
+
+LOG="${COUCH_UPDATE_LOG:-/var/log/couchos-update.log}"
+STATE_DIR="${COUCH_STATE_DIR:-/var/lib/couchos}"
+ESP="${COUCH_ESP:-/boot}"
+ROOT="${COUCH_ROOT:-/}"
+
+phase() { echo "== PHASE: $* =="; }
+fail()  { echo "== Update FAILED: $* =="; write_state 1 "$*"; exit 1; }
+
+write_state() {  # rc, message
+  mkdir -p "$STATE_DIR"
+  local changed=0 reboot=false kernel=false
+  [[ -s "$STATE_DIR/changed.txt" ]] && changed=$(wc -l < "$STATE_DIR/changed.txt")
+  # A restart is needed for the kernel, drivers, graphics stack and core libraries
+  if grep -Eq '^(linux|linux-lts|linux-firmware.*|nvidia.*|lib32-nvidia.*|mesa|lib32-mesa|vulkan-.*|systemd|glibc|gamescope|cyan-skillfish-governor-smu) ' "$STATE_DIR/changed.txt" 2>/dev/null; then
+    reboot=true
+  fi
+  grep -Eq '^(linux|linux-lts) ' "$STATE_DIR/changed.txt" 2>/dev/null && kernel=true
+  printf '{"time": %s, "rc": %s, "message": "%s", "changed": %s, "needsReboot": %s, "kernelChanged": %s}\n' \
+    "$(date +%s)" "$1" "${2//\"/\'}" "$changed" "$reboot" "$kernel" > "$STATE_DIR/last-update.json"
+}
+
+# A main kernel without the NVIDIA module would start in basic graphics: prefer the backup.
+check_drivers() {
+  pacman -Qq 2>/dev/null | grep -Eq '^nvidia(-580xx)?-dkms$|^nvidia-open-dkms$' || return 0
+  # each installed kernel's module folder names its package in a "pkgbase" file
+  kdir() { for d in "$ROOT"/usr/lib/modules/*; do [[ "$(cat "$d/pkgbase" 2>/dev/null)" == "$1" ]] && echo "$d"; done | tail -1; }
+  local main lts
+  main=$(kdir linux); lts=$(kdir linux-lts)
+  has_nv() { [[ -n "$1" ]] && find "$1" -name 'nvidia.ko*' -print -quit 2>/dev/null | grep -q .; }
+  if has_nv "$main"; then
+    echo "NVIDIA driver is built for the main kernel."
+    if [[ -f "$STATE_DIR/kernel-auto" ]]; then          # we switched away earlier; switch back
+      bootctl set-default "" >/dev/null 2>&1; rm -f "$STATE_DIR/kernel-auto"; echo main > "$STATE_DIR/kernel-choice"
+      echo "Switched back to the main kernel."
+    fi
+  elif has_nv "$lts"; then
+    echo "WARNING: the NVIDIA driver did not build for the new main kernel."
+    echo "The console will start with the backup kernel until a later update fixes it."
+    bootctl set-default couchos-lts.conf >/dev/null 2>&1 && touch "$STATE_DIR/kernel-auto" && echo backup > "$STATE_DIR/kernel-choice"
+  else
+    echo "WARNING: the NVIDIA driver did not build for any kernel; graphics will run in basic mode."
+  fi
+}
+
+# Apps Foxhaven may install or remove for you (official Arch repos only)
+EXTRA_APPS="discord"
+app_ok() { [[ " $EXTRA_APPS " == *" $1 "* ]]; }
+
+case "${1:-}" in
+  update)
+    ADD=""
+    if [[ "${2:-}" == --add ]]; then
+      app_ok "${3:-}" || { echo "not an app CouchOS can install: ${3:-}"; exit 2; }
+      ADD="$3"
+    elif [[ -n "${2:-}" ]]; then
+      echo "bad update option"; exit 2
+    fi
+    mkdir -p "$STATE_DIR"
+    exec >>"$LOG" 2>&1
+    echo; echo "== Update started $(date '+%F %T') =="
+
+    phase "Checking"
+    [[ -d "${COUCH_LIVE_MARK:-/run/archiso}" ]] && fail "this is the live USB; install to disk to get updates"
+    if [[ -e "$ROOT/var/lib/pacman/db.lck" ]]; then
+      if pgrep -x pacman >/dev/null; then fail "another update is already running"; fi
+      echo "Removing a stale lock left by an interrupted update."
+      rm -f "$ROOT/var/lib/pacman/db.lck"
+    fi
+    free_root=$(df -Pm "$ROOT" 2>/dev/null | awk 'NR==2 {print $4}'); free_root=${free_root:-99999}
+    free_boot=$(df -Pm "$ESP" 2>/dev/null | awk 'NR==2 {print $4}')
+    (( free_root < 3000 )) && fail "only ${free_root} MB free; at least 3 GB is needed"
+    [[ -n "$free_boot" ]] && (( free_boot < 150 )) && fail "the boot partition has only ${free_boot} MB free"
+    curl -fsS --max-time 15 -o /dev/null https://archlinux.org || fail "no internet connection"
+    pacman -Q > "$STATE_DIR/before.txt"
+
+    phase "Backing up the system"
+    # The state right before an update is the one most worth keeping
+    couch-backup create pre-update --if-healthy; brc=$?
+    if (( brc != 0 )); then
+      recent=$(couch-backup list 2>/dev/null | python3 -c '
+import json, sys, time
+s = json.load(sys.stdin).get("snapshots", [])
+print(1 if s and time.time() - s[0]["created"] < 7 * 86400 else 0)' 2>/dev/null)
+      if [[ "$recent" == 1 ]]; then
+        echo "Couldn't make a fresh backup (see above), but one from the last 7 days exists; continuing."
+      else
+        fail "couldn't back up the system first, and there's no recent backup to fall back on"
+      fi
+    fi
+
+    phase "Updating signing keys"
+    # An out-of-date keyring is the most common reason Arch updates fail after a long break
+    pacman -Sy --needed --noconfirm --noprogressbar archlinux-keyring || fail "could not update the signing keys"
+
+    phase "Updating system packages"
+    # Never a partial update: the keyring step above is always followed by the full -Su
+    if ! pacman -Su --noconfirm --noprogressbar; then
+      pacman -Q > "$STATE_DIR/after.txt"
+      diff <(sort "$STATE_DIR/before.txt") <(sort "$STATE_DIR/after.txt") | sed -n 's/^> //p' > "$STATE_DIR/changed.txt"
+      fail "pacman reported an error; nothing further was changed (see the lines above)"
+    fi
+    if [[ -n "$ADD" ]]; then
+      phase "Installing $ADD"
+      # The package lists were just refreshed and the system fully updated, so this is safe
+      pacman -S --needed --noconfirm --noprogressbar "$ADD" || fail "could not install $ADD"
+    fi
+    pacman -Q > "$STATE_DIR/after.txt"
+    diff <(sort "$STATE_DIR/before.txt") <(sort "$STATE_DIR/after.txt") | sed -n 's/^> //p' > "$STATE_DIR/changed.txt"
+    echo "$(wc -l < "$STATE_DIR/changed.txt") packages updated."
+
+    phase "Updating console apps (AUR)"
+    couch-aur update || echo "WARNING: some console apps could not be rebuilt; they'll be retried next update."
+
+    phase "Checking drivers"
+    check_drivers
+
+    write_state 0 "ok"
+    if grep -q '"needsReboot": true' "$STATE_DIR/last-update.json"; then
+      echo "== Update finished OK. Restart to finish (new kernel, drivers or graphics). =="
+    else
+      echo "== Update finished OK. =="
+    fi
+    ;;
+  timezone)
+    tz="${2:-}"
+    [[ "$tz" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ && -f "/usr/share/zoneinfo/$tz" ]] || { echo "bad timezone"; exit 2; }
+    timedatectl set-timezone "$tz"
+    ;;
+  profile)
+    p="${2:-}"
+    [[ "$p" =~ ^(performance|balanced|power-saver)$ ]] || { echo "bad profile"; exit 2; }
+    command -v powerprofilesctl >/dev/null || exit 0
+    # Not every CPU offers "performance"; fall back quietly
+    powerprofilesctl set "$p" 2>/dev/null || powerprofilesctl set balanced 2>/dev/null || true
+    ;;
+  kernel)
+    choice="${2:-}"
+    [[ "$choice" =~ ^(main|backup)$ ]] || { echo "bad kernel choice"; exit 2; }
+    if [[ "$choice" == main ]]; then
+      bootctl set-default "" >/dev/null 2>&1
+    else
+      bootctl set-default couchos-lts.conf >/dev/null 2>&1
+    fi
+    rm -f "$STATE_DIR/kernel-auto"
+    mkdir -p "$STATE_DIR"; echo "$choice" > "$STATE_DIR/kernel-choice"
+    ;;
+  app)
+    [[ "${2:-}" == remove ]] && app_ok "${3:-}" || { echo "bad app command"; exit 2; }
+    pacman -Q "$3" >/dev/null 2>&1 || { echo "$3 isn't installed"; exit 0; }
+    [[ -e "$ROOT/var/lib/pacman/db.lck" ]] && { echo "an update is running; try again after it"; exit 1; }
+    pacman -Rns --noconfirm --noprogressbar "$3"
+    ;;
+  backup)
+    id_ok() { [[ "$1" =~ ^[0-9]{8}-[0-9]{6}$ ]]; }
+    case "${2:-}" in
+      now)     exec >>"${COUCH_BACKUP_LOG:-/var/log/couchos-backup.log}" 2>&1
+               couch-backup create manual ;;
+      restore) [[ "${3:-}" =~ ^(newest|proven)$ ]] || id_ok "${3:-}" || { echo "bad backup id"; exit 2; }
+               couch-backup request-restore "$3" ;;
+      pin|unpin|delete)
+               id_ok "${3:-}" || { echo "bad backup id"; exit 2; }
+               couch-backup "$2" "$3" ;;
+      size)    [[ "${3:-}" =~ ^[0-9]{1,3}$ ]] || { echo "bad size"; exit 2; }
+               couch-backup resize "$3" ;;
+      auto)    [[ "${3:-}" =~ ^(on|off)$ ]] || { echo "bad value"; exit 2; }
+               couch-backup auto "$3" ;;
+      *) echo "bad backup command"; exit 2 ;;
+    esac
+    ;;
+  *)
+    echo "usage: couch-admin update [--add discord] | app remove discord | timezone <Area/City> | profile <performance|balanced|power-saver> | kernel <main|backup> | backup ..." >&2
+    exit 2
+    ;;
+esac

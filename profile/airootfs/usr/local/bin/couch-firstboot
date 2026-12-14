@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# couch-firstboot: runs once, on the first start of a CouchOS disk image written to a drive.
+#  1. grows the root partition and filesystem to the whole drive (the image is only ~16 GB)
+#  2. reserves the system-backup space (the GB figure is in the flag file, default 20)
+#  3. switches on the BC-250 GPU clock governor if this is a BC-250
+# Each step is careful on its own: if one fails the console still starts, just smaller.
+set -uo pipefail
+
+FLAG="${COUCH_FIRSTBOOT_FLAG:-/var/lib/couchos/firstboot-pending}"
+LOG=/var/log/couchos-firstboot.log
+[[ -f "$FLAG" ]] || exit 0
+exec > >(tee -a "$LOG") 2>&1
+echo "== CouchOS first start, $(date)"
+GB="$(tr -dc 0-9 < "$FLAG")"; GB="${GB:-20}"
+
+grow_root() {
+  local src name disk part start total end guid
+  src="${COUCH_ROOT_SRC:-$(findmnt -no SOURCE /)}"                  # e.g. /dev/nvme0n1p2 (override: tests)
+  name="$(basename "$src")"
+  [[ -r "/sys/class/block/$name/partition" ]] || { echo "root is not a partition; not growing"; return 0; }
+  disk="/dev/$(lsblk -no PKNAME "$src" | head -1)"
+  part="$(cat "/sys/class/block/$name/partition")"
+  start="$(cat "/sys/class/block/$name/start")"
+  total="$(cat "/sys/class/block/$(basename "$disk")/size")"
+  end=$(( start + $(cat "/sys/class/block/$name/size") ))
+  # nothing to do when the partition already reaches (nearly) the end of the drive
+  if (( total - end < 2 * 1024 * 2048 )); then echo "root already fills $disk"; return 0; fi
+  # only the last partition can grow
+  local p
+  for p in /sys/class/block/"$(basename "$disk")"/*/start; do
+    (( $(cat "$p") > start )) && { echo "a partition follows root; not growing"; return 0; }
+  done
+  echo "growing $src on $disk to the whole drive"
+  guid="$(sgdisk -i "$part" "$disk" | awk -F': ' '/unique GUID/ {print $2}' | awk '{print $1}')"
+  sgdisk -e "$disk" || return 1                                     # backup GPT header to the real end
+  sgdisk -d "$part" -n "$part:$start:0" -t "$part:8300" -c "$part:couchroot" -u "$part:$guid" "$disk" || return 1
+  partx -u -n "$part" "$disk" || return 1                           # tell the kernel; works while mounted
+  resize2fs "$src" || return 1
+  echo "root is now $(df -h --output=size / | tail -1 | tr -d ' ')"
+}
+
+if grow_root; then echo "step 1 ok"; else echo "step 1 FAILED: the system keeps working at the image size"; fi
+
+if [[ ! -f /var/lib/couchos-backup/backup.img ]]; then
+  if /usr/local/bin/couch-backup init "$GB"; then echo "step 2 ok: ${GB} GB reserved for backups"
+  else echo "step 2 FAILED: set backup space later in Settings → Backups"; fi
+fi
+
+eval "$(/usr/local/bin/couch-gpu shell 2>/dev/null)" || true
+echo "graphics: ${GPU_LIST:-unknown}"
+if [[ "${GPU_BC250:-0}" == 1 ]] && systemctl list-unit-files cyan-skillfish-governor-smu.service >/dev/null 2>&1; then
+  systemctl enable --now cyan-skillfish-governor-smu.service && echo "step 3 ok: BC-250 GPU governor on"
+fi
+if [[ "${GPU_NVIDIA:-none}" == legacy || "${GPU_NVIDIA:-none}" == old ]]; then
+  echo "NOTE: this NVIDIA card is older than Turing; the disk image only has the modern driver."
+  echo "      Install from the live USB instead for the right driver."
+fi
+
+# Every drive written from the same image would share the build's machine id (used for DHCP
+# client ids and the journal); give this one its own, effective from the next start.
+rm -f /etc/machine-id && systemd-machine-id-setup >/dev/null && echo "new machine id"
+
+rm -f "$FLAG"
+systemctl disable couchos-firstboot.service 2>/dev/null || true
+echo "== first start finished"

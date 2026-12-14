@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly CouchOS system backup (only of a healthy system)
+After=couchos-health.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/couch-backup create weekly --if-healthy
+SuccessExitStatus=3
+Nice=19
+IOSchedulingClass=idle

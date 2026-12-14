@@ -1,0 +1,14 @@
+[Unit]
+Description=CouchOS first start: fill the drive, reserve backup space
+ConditionPathExists=/var/lib/couchos/firstboot-pending
+After=local-fs.target systemd-udev-settle.service
+Before=greetd.service display-manager.service couchos-health.service couchos-backup.timer
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/couch-firstboot
+StandardOutput=journal+console
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=multi-user.target

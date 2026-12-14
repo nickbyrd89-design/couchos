@@ -1,0 +1,26 @@
+#!/bin/sh
+# Automatic boot fallback for an installed CouchOS (systemd-boot boot counting).
+#
+# Boot order: CouchOS (main kernel, 3 tries) -> CouchOS backup kernel (3 tries)
+#             -> restore newest backup -> maintenance shell.
+# systemd-boot counts down each attempt; systemd marks an entry good only once the console
+# is confirmed healthy (couchos-health: Foxhaven came up). An entry that fails three times
+# is sorted last, so the next one in line boots.
+#
+#   rearm  after a good boot: put the counters back so the *next* problem is caught too
+#   reset  after an update or a restore: give previously failed entries fresh tries
+E="${COUCH_ESP:-/boot}/loader/entries"
+case "${1:-}" in
+  rearm)
+    for n in main lts; do
+      [ -f "$E/couchos-$n.conf" ] && mv "$E/couchos-$n.conf" "$E/couchos-$n+3.conf"
+    done ;;
+  reset)
+    for n in main lts; do
+      for f in "$E/couchos-$n.conf" "$E"/couchos-"$n"+*.conf; do
+        [ -e "$f" ] && [ "$f" != "$E/couchos-$n+3.conf" ] && mv "$f" "$E/couchos-$n+3.conf"
+      done
+    done ;;
+  *) echo "usage: couch-bootcheck rearm|reset" >&2; exit 2 ;;
+esac
+exit 0

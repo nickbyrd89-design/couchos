@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Runs inside gamescope. Starts background helpers, then keeps the front end alive.
+source /etc/couchos/couchos.conf
+# shellcheck disable=SC1091
+[[ -f "$HOME/.config/couchos/couchos.conf" ]] && source "$HOME/.config/couchos/couchos.conf"
+
+LOGDIR="$HOME/.local/state/couchos"
+mkdir -p "$LOGDIR"
+
+# File manager right-click actions ("Add to Foxhaven as a game/app"). Thunar owns
+# /etc/xdg/Thunar/uca.xml, so ours are merged into the user's own uca.xml, keeping their actions.
+UCA="$HOME/.config/Thunar/uca.xml"
+UCA_SRC="${COUCH_UCA_SRC:-/usr/share/couchos/thunar-uca.xml}"
+if ! grep -qs couchos-add-game "$UCA"; then
+  mkdir -p "${UCA%/*}"
+  if [[ -s "$UCA" ]] && grep -q '</actions>' "$UCA"; then
+    { sed '/<\/actions>/,$d' "$UCA"; sed -n '/<action>/,/<\/action>/p' "$UCA_SRC"; echo '</actions>'; } > "$UCA.new" \
+      && mv "$UCA.new" "$UCA"
+  else
+    cp "$UCA_SRC" "$UCA"
+  fi
+fi
+
+# Folders for things downloaded with the mouse and keyboard, and the file manager's sidebar
+mkdir -p "$HOME/Downloads" "$HOME/Programs" "$HOME/Games" "$HOME/ROMs"
+BM="$HOME/.config/gtk-3.0/bookmarks"
+if [[ ! -s "$BM" ]]; then
+  mkdir -p "${BM%/*}"
+  {
+    echo "file://$HOME/Downloads Downloads"
+    echo "file://$HOME/Programs Programs"
+    echo "file://$HOME/Games Games (PC ports)"
+    echo "file://$HOME/ROMs ROMs"
+    echo "file://$HOME/Games/Windows/drive_c Windows C: drive"
+  } > "$BM"
+fi
+
+# Library scan once per boot (not on every interface restart)
+FLAG="${XDG_RUNTIME_DIR:-/tmp}/couchos-synced"
+if [[ "${COUCH_SYNC_ON_BOOT:-1}" == 1 && ! -e "$FLAG" ]]; then
+  touch "$FLAG"
+  /usr/local/bin/couch-sync >>"$LOGDIR/sync.log" 2>&1 &
+fi
+
+# couch-ui must belong to *this* gamescope display, so replace any older copy.
+# It also provides the Select+Start quit combo, whichever front end is used.
+pkill -u "$(id -u)" -f '^python3? /usr/local/bin/couch-ui' 2>/dev/null
+pkill -u "$(id -u)" -f '/usr/local/bin/couch-ui$' 2>/dev/null
+sleep 0.3
+/usr/local/bin/couch-ui >>"$LOGDIR/couch-ui.log" 2>&1 &
+for _ in $(seq 50); do curl -fs http://127.0.0.1:7777/api/config >/dev/null && break; sleep 0.1; done
+
+if [[ "${COUCH_START_STEAM:-1}" == 1 ]] && command -v steam >/dev/null; then
+  steam -silent >>"$LOGDIR/steam.log" 2>&1 &
+fi
+
+# Foxhaven front end: Chromium in kiosk mode, talking to couch-ui
+foxhaven() {
+  chromium --kiosk --app=http://127.0.0.1:7777/ \
+    --user-data-dir="$HOME/.local/state/couchos/chromium" \
+    --ozone-platform=x11 --no-first-run --noerrdialogs --disable-infobars \
+    --disable-session-crashed-bubble --disable-features=Translate,MediaRouter \
+    --autoplay-policy=no-user-gesture-required --enable-gpu-rasterization \
+    --password-store=basic --check-for-update-interval=31536000
+}
+
+pick_frontend() {
+  if [[ -n "$COUCH_FRONTEND" ]]; then echo "$COUCH_FRONTEND"; return; fi
+  if command -v chromium >/dev/null; then echo "foxhaven"; return; fi
+  if command -v es-de >/dev/null; then echo "es-de"; return; fi
+  if [[ -x /opt/couchos/ES-DE.AppImage ]]; then echo "/opt/couchos/ES-DE.AppImage"; return; fi
+  # Last resort so the box is never a black screen
+  echo "steam -gamepadui"
+}
+
+FRONTEND="$(pick_frontend)"
+fails=0
+while true; do
+  start=$SECONDS
+  if [[ "$FRONTEND" == foxhaven ]]; then
+    foxhaven >>"$LOGDIR/frontend.log" 2>&1
+  else
+    # shellcheck disable=SC2086
+    $FRONTEND >>"$LOGDIR/frontend.log" 2>&1
+  fi
+  # Crash-loop guard: if it dies within 5s five times in a row, fall back to Steam
+  if (( SECONDS - start < 5 )); then
+    (( ++fails >= 5 )) && FRONTEND="steam -gamepadui" && fails=0
+  else
+    fails=0
+  fi
+  sleep 1
+done

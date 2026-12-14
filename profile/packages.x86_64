@@ -1,0 +1,107 @@
+# Official-repo packages added on top of Arch's releng set.
+# (AUR packages live in aur.txt.)
+
+# --- Graphics: every vendor ships on the USB; couch-gpu picks at boot, couch-install picks for disk ---
+# AMD + Intel (Mesa; RADV also drives the BC-250, which needs Mesa 25.1+)
+mesa
+lib32-mesa
+vulkan-radeon
+lib32-vulkan-radeon
+vulkan-intel
+lib32-vulkan-intel
+intel-media-driver
+vulkan-icd-loader
+lib32-vulkan-icd-loader
+# NVIDIA Turing and newer (RTX 20xx / GTX 16xx and up). Lines starting "nvidia"/"lib32-nvidia"
+# are swapped by couch-install for the right driver (or none) on the target machine.
+nvidia-open
+nvidia-utils
+lib32-nvidia-utils
+nvidia-settings
+# Older NVIDIA on the live USB (basic mode) uses nouveau + NVK
+vulkan-nouveau
+# Hardware detection
+pciutils
+
+# --- Session ---
+greetd
+gamescope
+cage
+xorg-xwayland
+pipewire
+pipewire-pulse
+pipewire-alsa
+wireplumber
+lib32-pipewire
+networkmanager
+bluez
+bluez-utils
+xdg-utils
+noto-fonts
+ttf-liberation
+
+# --- Front end ---
+chromium
+curl
+python-evdev
+sudo
+iproute2
+
+# Game streaming from another PC (in Arch's own repos since 2025)
+moonlight-qt
+
+# --- Desktop tools (mouse + keyboard): web browser, file manager, side programs ---
+firefox
+thunar
+thunar-archive-plugin
+thunar-volman
+tumbler
+gvfs
+udisks2
+xarchiver
+unzip
+7zip
+fuse2
+zenity
+xdg-desktop-portal
+xdg-desktop-portal-gtk
+xdg-user-dirs
+adwaita-icon-theme
+# Windows programs outside Steam (Proton via umu)
+umu-launcher
+
+# --- Stores / launchers ---
+steam
+lutris
+gamemode
+lib32-gamemode
+mangohud
+lib32-mangohud
+
+# --- Emulation ---
+retroarch
+retroarch-assets-ozone
+libretro-core-info
+libretro-nestopia
+libretro-snes9x
+libretro-mgba
+libretro-genesis-plus-gx
+libretro-mupen64plus-next
+libretro-beetle-psx-hw
+libretro-ppsspp
+libretro-flycast
+
+# --- System: power, maintenance ---
+zram-generator
+powertop
+power-profiles-daemon
+pacman-contrib
+reflector
+rsync
+
+# --- Tooling used by couch-sync / couch-install ---
+python
+gptfdisk
+dosfstools
+e2fsprogs
+arch-install-scripts

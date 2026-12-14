@@ -1,0 +1,2 @@
+# Foxhaven settings may run the validated helper as root (updates, time zone). Nothing else.
+gamer ALL=(root) NOPASSWD: /usr/local/bin/couch-admin

@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekly CouchOS system backup
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=2h
+# not right at boot: give the console time to prove itself healthy first
+OnBootSec=20min
+
+[Install]
+WantedBy=timers.target

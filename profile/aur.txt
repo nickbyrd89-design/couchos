@@ -1,0 +1,21 @@
+# AUR packages built into a local repo at ISO build time.
+#
+# Format:  name [optional] [repo-only]
+#   optional   if it fails to build, warn and carry on (the console works without it)
+#   repo-only  build into the local repo but don't put it on the live USB;
+#              couch-install installs it on machines that need it
+#
+# Order matters: list an AUR dependency before the package that needs it.
+# Split packages are fine: the build looks up each name's package base on the AUR.
+
+heroic-games-launcher-bin
+emulationstation-de                       optional
+
+# AMD BC-250: GPU clock governor (without it the GPU is stuck at 1500 MHz).
+# Harmless on other machines: couch-gpu only starts it on a BC-250.
+cyan-skillfish-governor-smu optional
+
+# NVIDIA Maxwell / Pascal / Volta (GTX 9xx, 10xx, Titan V): NVIDIA's last driver for them.
+# Conflicts with the Turing+ driver on the USB, so installed to disk only when needed.
+nvidia-580xx-utils          optional repo-only
+lib32-nvidia-580xx-utils    optional repo-only

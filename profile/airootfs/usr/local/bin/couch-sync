@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""
+couch-sync: gather every installed game into one library.
+
+Sources: Steam, Heroic (Epic / GOG / Amazon), Lutris, ROMs in ~/ROMs/<system>/, and programs
+you added yourself (~/.config/couchos/custom.json: PC ports, launchers, tools).
+
+Outputs
+  ~/.local/share/couchos/library.json   read by the Foxhaven front end (couch-ui)
+  ~/.local/share/couchos/art/           header / hero / cover images per game
+  ~/ROMs/<store>/*.couch + ES-DE gamelists   (kept so ES-DE still works as a fallback)
+
+Uninstalled games disappear on the next run. If one store fails to scan,
+its previous entries are kept rather than wiped.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.request
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+
+HOME = Path.home()
+ROMS = Path(os.environ.get("COUCH_ROMS", HOME / "ROMs"))
+ESDE = Path(os.environ.get("COUCH_ESDE", HOME / "ES-DE"))
+DATA = Path(os.environ.get("COUCH_DATA", HOME / ".local/share/couchos"))
+CACHE = Path(os.environ.get("COUCH_CACHE", HOME / ".cache/couchos"))
+ART = DATA / "art"
+STUB_EXT = ".couch"
+STORE_SYSTEMS = ["steam", "epic", "gog", "amazon", "lutris", "ports", "apps"]
+CUSTOM = Path(os.environ.get("COUCH_CUSTOM", HOME / ".config/couchos/custom.json"))
+LIBRETRO = Path("/usr/lib/libretro")
+
+STEAM_SKIP = re.compile(r"^(Proton|Steam Linux Runtime|Steamworks Common|Steam Runtime|SteamVR)", re.I)
+STEAM_SKIP_IDS = {"228980"}
+STEAM_CDN = "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/{name}"
+
+# folder -> (label, libretro core, extensions)
+ROM_SYSTEMS = {
+    "nes":       ("NES", "nestopia", {".nes", ".zip"}),
+    "snes":      ("SNES", "snes9x", {".sfc", ".smc", ".zip"}),
+    "gb":        ("Game Boy", "mgba", {".gb", ".zip"}),
+    "gbc":       ("Game Boy Color", "mgba", {".gbc", ".zip"}),
+    "gba":       ("Game Boy Advance", "mgba", {".gba", ".zip"}),
+    "megadrive": ("Mega Drive", "genesis_plus_gx", {".md", ".gen", ".smd", ".bin", ".zip"}),
+    "n64":       ("Nintendo 64", "mupen64plus_next", {".n64", ".z64", ".v64", ".zip"}),
+    "psx":       ("PlayStation", "mednafen_psx_hw", {".cue", ".chd", ".pbp", ".m3u"}),
+    "psp":       ("PSP", "ppsspp", {".iso", ".cso", ".pbp", ".chd"}),
+    "dreamcast": ("Dreamcast", "flycast", {".chd", ".cdi", ".gdi"}),
+}
+
+
+@dataclass
+class Game:
+    system: str                     # steam/epic/gog/amazon/lutris/retro/ports/apps
+    title: str
+    launch: dict                    # KEY=VALUE for couch-launch
+    uid: str                        # stable id
+    art: dict = field(default_factory=dict)   # header/hero/cover -> Path or URL
+    meta: dict = field(default_factory=dict)  # description, genre, developer, release, rating, platformLabel
+    header_has_logo: bool = False
+
+
+def log(*a):
+    print("[couch-sync]", *a, flush=True)
+
+
+def load_json(p: Path):
+    try:
+        return json.loads(Path(p).read_text(errors="replace"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def short_hash(s: str) -> str:
+    return hashlib.sha1(s.encode()).hexdigest()[:10]
+
+
+# ---------------------------------------------------------------- Steam ----
+def unescape(s: str) -> str:
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)), s)
+
+
+def parse_vdf(text: str) -> dict:
+    """Minimal Valve KeyValues (text VDF/ACF) parser."""
+    tokens = re.findall(r'"((?:[^"\\]|\\.)*)"|([{}])', text)
+    pos = 0
+
+    def block() -> dict:
+        nonlocal pos
+        out: dict = {}
+        while pos < len(tokens):
+            s, brace = tokens[pos]
+            pos += 1
+            if brace == "}":
+                return out
+            key = unescape(s)
+            s2, brace2 = tokens[pos]
+            pos += 1
+            out[key] = block() if brace2 == "{" else unescape(s2)
+        return out
+
+    return block()
+
+
+def steam_roots() -> list[Path]:
+    seen, out = set(), []
+    for c in (HOME / ".local/share/Steam", HOME / ".steam/steam", HOME / ".var/app/com.valvesoftware.Steam/data/Steam"):
+        if c.exists():
+            r = c.resolve()
+            if r not in seen:
+                seen.add(r)
+                out.append(r)
+    return out
+
+
+def steam_art(root: Path, appid: str) -> dict:
+    cache = root / "appcache/librarycache"
+    want = {"header": "header.jpg", "hero": "library_hero.jpg", "cover": "library_600x900.jpg"}
+    art = {}
+    for key, name in want.items():
+        for p in (cache / f"{appid}_{name}", cache / appid / name):
+            if p.exists():
+                art[key] = p
+                break
+        else:
+            art[key] = STEAM_CDN.format(appid=appid, name=name)
+    return art
+
+
+def steam_meta(appid: str, allow_net: bool) -> dict:
+    cf = CACHE / "meta" / f"steam-{appid}.json"
+    data = load_json(cf)
+    if data is None and allow_net:
+        try:
+            url = f"https://store.steampowered.com/api/appdetails?appids={appid}&l=english"
+            with urllib.request.urlopen(url, timeout=8) as r:
+                data = json.load(r).get(appid, {}).get("data", {}) or {}
+            cf.parent.mkdir(parents=True, exist_ok=True)
+            cf.write_text(json.dumps(data))
+        except Exception:  # noqa: BLE001
+            data = None
+    if not data:
+        return {}
+    rating = ""
+    esrb = (data.get("ratings") or {}).get("esrb") or {}
+    if esrb.get("rating"):
+        rating = {"e": "Everyone", "e10": "Everyone 10+", "t": "Teen", "m": "Mature 17+", "ao": "Adults Only"}.get(
+            esrb["rating"].lower(), esrb["rating"].upper())
+    elif str(data.get("required_age", "0")) not in ("0", ""):
+        rating = f"Ages {data['required_age']}+"
+    desc = html.unescape(re.sub(r"<[^>]+>", " ", data.get("short_description", ""))).strip()
+    return {
+        "description": re.sub(r"\s+", " ", desc),
+        "genre": ", ".join(g.get("description", "") for g in (data.get("genres") or [])[:2]),
+        "developer": ", ".join((data.get("developers") or [])[:1]),
+        "release": (data.get("release_date") or {}).get("date", ""),
+        "rating": rating,
+    }
+
+
+def scan_steam(allow_net: bool) -> list[Game]:
+    games: dict[str, Game] = {}
+    for root in steam_roots():
+        libs = {root}
+        lf = root / "steamapps/libraryfolders.vdf"
+        if lf.exists():
+            for entry in parse_vdf(lf.read_text(errors="replace")).get("libraryfolders", {}).values():
+                if isinstance(entry, dict) and entry.get("path"):
+                    libs.add(Path(entry["path"]))
+        for lib in libs:
+            for acf in glob.glob(str(lib / "steamapps/appmanifest_*.acf")):
+                try:
+                    st = parse_vdf(Path(acf).read_text(errors="replace")).get("AppState", {})
+                except Exception as e:  # noqa: BLE001
+                    log("skip", acf, e)
+                    continue
+                appid, name = st.get("appid"), st.get("name")
+                if not appid or not name or appid in STEAM_SKIP_IDS or STEAM_SKIP.match(name):
+                    continue
+                if not int(st.get("StateFlags", "4")) & 4:
+                    continue
+                games[appid] = Game(
+                    "steam", name, {"TYPE": "steam", "ID": appid}, f"steam-{appid}",
+                    steam_art(root, appid), steam_meta(appid, allow_net), header_has_logo=True,
+                )
+    return list(games.values())
+
+
+# --------------------------------------------------------------- Heroic ----
+def heroic_roots() -> list[Path]:
+    return [p for p in (HOME / ".config/heroic", HOME / ".var/app/com.heroicgameslauncher.hgl/config/heroic") if p.exists()]
+
+
+def heroic_index(*files: Path) -> dict[str, dict]:
+    """id -> store-cache record (title, art URLs, description...) from any Heroic cache file."""
+    idx: dict[str, dict] = {}
+
+    def walk(o):
+        if isinstance(o, dict):
+            gid = o.get("app_name") or o.get("appName") or o.get("id")
+            if gid and isinstance(o.get("title"), str):
+                idx.setdefault(str(gid), o)
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    for f in files:
+        if f.exists():
+            walk(load_json(f))
+    return idx
+
+
+def heroic_game(system, runner, app, rec, fallback_title) -> Game:
+    rec = rec or {}
+    ext = rec.get("extra") or {}
+    about = ext.get("about") or {}
+    desc = about.get("shortDescription") or about.get("description") or rec.get("description") or ""
+    art = {}
+    if rec.get("art_background") or rec.get("art_cover"):
+        art["hero"] = rec.get("art_background") or rec.get("art_cover")
+    if rec.get("art_cover"):
+        art["header"] = rec["art_cover"]
+    if rec.get("art_square"):
+        art["cover"] = rec["art_square"]
+    genres = (ext.get("genres") or rec.get("genres") or [])
+    return Game(
+        system, rec.get("title") or fallback_title, {"TYPE": "heroic", "RUNNER": runner, "ID": app}, f"{system}-{app}", art,
+        {
+            "description": re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", str(desc)))).strip()[:600],
+            "developer": rec.get("developer") or "",
+            "genre": ", ".join(g if isinstance(g, str) else g.get("name", "") for g in genres[:2]),
+            "release": str(rec.get("releaseDate") or ext.get("releaseDate") or "")[:10],
+        },
+        header_has_logo=bool(art.get("header")),
+    )
+
+
+def scan_heroic() -> list[Game]:
+    out: list[Game] = []
+    for root in heroic_roots():
+        sc = root / "store_cache"
+        # Epic (legendary)
+        idx = heroic_index(sc / "legendary_library.json")
+        for app, info in (load_json(root / "legendaryConfig/legendary/installed.json") or {}).items():
+            out.append(heroic_game("epic", "legendary", app, idx.get(app) or {"title": (info or {}).get("title")}, app))
+        # GOG
+        gog = load_json(root / "gog_store/installed.json") or {}
+        idx = heroic_index(root / "gog_store/library.json", sc / "gog_library.json")
+        for g in gog.get("installed", []) if isinstance(gog, dict) else []:
+            app = str(g.get("appName", ""))
+            if app:
+                out.append(heroic_game("gog", "gog", app, idx.get(app), Path(g.get("install_path", app)).name))
+        # Amazon (nile)
+        nile = load_json(root / "nile_config/nile/installed.json") or []
+        idx = heroic_index(root / "nile_config/nile/library.json", sc / "nile_library.json")
+        for g in nile if isinstance(nile, list) else []:
+            app = str(g.get("id", ""))
+            if app:
+                out.append(heroic_game("amazon", "nile", app, idx.get(app), Path(g.get("path", app)).name))
+    return out
+
+
+# --------------------------------------------------------------- Lutris ----
+def scan_lutris() -> list[Game]:
+    if not shutil.which("lutris"):
+        return []
+    res = subprocess.run(["lutris", "-l", "-o", "-j"], capture_output=True, text=True, timeout=60)
+    data = json.loads(res.stdout or "[]")
+    base = HOME / ".local/share/lutris"
+    out = []
+    for g in data:
+        if g.get("runner") == "steam":
+            continue
+        slug = g.get("slug") or ""
+        art = {}
+        for key, sub in (("header", "banners"), ("cover", "coverart"), ("hero", "coverart")):
+            for ext in (".jpg", ".png"):
+                p = base / sub / f"{slug}{ext}"
+                if p.exists():
+                    art[key] = p
+                    break
+        out.append(Game("lutris", g.get("name") or slug, {"TYPE": "lutris", "ID": str(g["id"])}, f"lutris-{g['id']}", art,
+                        {"platformLabel": "Lutris"}, header_has_logo="header" in art))
+    return out
+
+
+# ----------------------------------------------------------------- ROMs ----
+def scan_roms() -> list[Game]:
+    out = []
+    for folder, (label, core, exts) in ROM_SYSTEMS.items():
+        d = ROMS / folder
+        if not d.is_dir():
+            continue
+        core_so = LIBRETRO / f"{core}_libretro.so"
+        files = sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() in exts)
+        # A .cue/.m3u already references its .bin tracks; don't list those separately
+        if folder == "megadrive":
+            files = [p for p in files if not (p.suffix.lower() == ".bin" and p.with_suffix(".cue").exists())]
+        for p in files:
+            stem = p.stem
+            title = re.sub(r"\s*[\(\[].*?[\)\]]", "", stem).strip() or stem   # drop (USA) [!] tags
+            art = {}
+            for key, sub in (("header", "screenshots"), ("cover", "covers"), ("hero", "screenshots")):
+                for ext in (".png", ".jpg"):
+                    q = ESDE / "downloaded_media" / folder / sub / f"{stem}{ext}"
+                    if q.exists():
+                        art[key] = q
+                        break
+            out.append(Game("retro", title, {"TYPE": "retro", "CORE": str(core_so), "ROM": str(p)},
+                            f"rom-{folder}-{short_hash(str(p))}", art, {"platformLabel": label}))
+    return out
+
+
+# ----------------------------------------------------------------- Apps ----
+def builtin_apps() -> list[Game]:
+    # (title, command, icon, blurb, desktop program?)
+    apps = [
+        ("Firefox", "firefox", "web", "Browse and download (mouse and keyboard)", True),
+        ("Files", "thunar \"$HOME\"", "folder", "Downloads, Programs, USB drives", True),
+        ("Discord", "discord", "chat", "Voice and chat", True),
+        ("Moonlight", "moonlight", "stream", "Stream from another PC"),
+        ("Steam Big Picture", "steam steam://open/bigpicture", "store", "Store, friends, downloads"),
+        ("Heroic", "heroic || flatpak run com.heroicgameslauncher.hgl", "store", "Epic, GOG and Amazon sign-in"),
+        ("Lutris", "lutris", "controller", "Other launchers"),
+        ("RetroArch", "retroarch", "retro", "Emulator settings"),
+    ]
+    out = []
+    for title, cmd, ic, blurb, *desk in apps:
+        exe = cmd.split()[0]
+        if exe.startswith("/") or shutil.which(exe):
+            launch = {"TYPE": "cmd", "CMD": cmd}
+            if desk and desk[0]:
+                launch["DESKTOP"] = "1"
+            out.append(Game("apps", title, launch, "app-" + re.sub(r"\W+", "-", title.lower()),
+                            meta={"icon": ic, "blurb": blurb}))
+    return out
+
+
+# --------------------------------------------------- your own programs ----
+RUN_LABEL = {"appimage": "AppImage", "native": "Linux program", "script": "Script",
+             "windows": "Windows (Proton)", "desktop": "Installed app"}
+RUN_ICON = {"windows": "windows", "desktop": "apps"}
+
+
+def load_custom() -> list[dict]:
+    data = load_json(CUSTOM) or {}
+    return [e for e in data.get("entries", []) if isinstance(e, dict) and e.get("id") and e.get("file")]
+
+
+def scan_custom() -> list[Game]:
+    """Programs added in Foxhaven or with the file manager's "Add to Foxhaven"."""
+    out = []
+    for e in load_custom():
+        f = Path(e["file"])
+        if not f.exists():
+            log(f"custom program missing, hidden until it's back: {f}")
+            continue
+        run = e.get("run", "native")
+        launch = {"TYPE": "custom", "RUN": run, "FILE": str(f)}
+        title = e.get("title") or f.stem
+        if e.get("kind") == "game":
+            art = {}
+            img = e.get("art")
+            if img and Path(img).is_file():
+                art = {"header": Path(img), "cover": Path(img), "hero": Path(img)}
+            out.append(Game("ports", title, launch, e["id"], art, {"platformLabel": RUN_LABEL.get(run, "PC")}))
+        else:
+            out.append(Game("apps", title, launch, e["id"],
+                            meta={"icon": RUN_ICON.get(run, "apps"), "blurb": RUN_LABEL.get(run, "Program"), "custom": True}))
+    return out
+
+
+# ------------------------------------------------------------- art cache ----
+def cache_art(g: Game, allow_net: bool) -> dict:
+    """Copy/download each art source into ART/<uid>-<kind>.<ext>; return {kind: filename}."""
+    ART.mkdir(parents=True, exist_ok=True)
+    out = {}
+    for kind, src in g.art.items():
+        if not src:
+            continue
+        ext = Path(str(src).split("?")[0]).suffix.lower()
+        ext = ext if ext in (".jpg", ".jpeg", ".png", ".webp") else ".jpg"
+        dest = ART / f"{g.uid}-{kind}{ext}"
+        if not dest.exists():
+            try:
+                if isinstance(src, Path):
+                    shutil.copyfile(src, dest)
+                elif allow_net:
+                    req = urllib.request.Request(str(src), headers={"User-Agent": "couchos/1"})
+                    with urllib.request.urlopen(req, timeout=8) as r, open(dest, "wb") as f:
+                        shutil.copyfileobj(r, f)
+            except Exception:  # noqa: BLE001
+                dest.unlink(missing_ok=True)
+        if dest.exists() and dest.stat().st_size > 0:
+            out[kind] = dest.name
+    return out
+
+
+def write_library(games: list[Game], apps: list[Game], allow_net: bool, keep: dict):
+    DATA.mkdir(parents=True, exist_ok=True)
+    entries = []
+    for g in games:
+        art = cache_art(g, allow_net)
+        e = {"id": g.uid, "title": g.title, "system": g.system, "launch": g.launch,
+             "headerHasLogo": g.header_has_logo and "header" in art}
+        for k in ("header", "hero", "cover"):
+            if k in art:
+                e[k] = "/art/" + art[k]
+        e.update({k: v for k, v in g.meta.items() if v})
+        entries.append(e)
+    # stores that failed this run keep their previous entries
+    entries += keep.get("games", [])
+    entries.sort(key=lambda e: e["title"].lower())
+    app_entries = [{"id": a.uid, "title": a.title, "launch": a.launch, **a.meta} for a in apps]
+    tmp = DATA / "library.json.tmp"
+    tmp.write_text(json.dumps({"games": entries, "apps": app_entries}, indent=1))
+    tmp.replace(DATA / "library.json")
+    log(f"library.json: {len(entries)} games, {len(app_entries)} apps")
+
+
+# ---------------------------------------------------- ES-DE fallback ----
+def safe_name(title: str) -> str:
+    s = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", title).strip().rstrip(".")
+    return s[:120] or "Untitled"
+
+
+def publish_esde(system: str, games: list[Game]):
+    sysdir = ROMS / system
+    sysdir.mkdir(parents=True, exist_ok=True)
+    wanted: dict[str, Game] = {}
+    for g in sorted(games, key=lambda g: g.title.lower()):
+        base = name = safe_name(g.title)
+        n = 2
+        while name + STUB_EXT in wanted:
+            name = f"{base} ({n})"
+            n += 1
+        wanted[name + STUB_EXT] = g
+    for fn, g in wanted.items():
+        content = "".join(f"{k}={v}\n" for k, v in g.launch.items())
+        p = sysdir / fn
+        if not p.exists() or p.read_text() != content:
+            p.write_text(content)
+    for p in sysdir.glob("*" + STUB_EXT):
+        if p.name not in wanted:
+            p.unlink()
+
+    gl_path = ESDE / "gamelists" / system / "gamelist.xml"
+    gl_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        tree = ET.parse(gl_path)
+        root = tree.getroot()
+    except Exception:  # noqa: BLE001
+        root = ET.Element("gameList")
+        tree = ET.ElementTree(root)
+    existing = {}
+    for el in list(root.findall("game")):
+        path = (el.findtext("path") or "").removeprefix("./")
+        if path.endswith(STUB_EXT) and path not in wanted:
+            root.remove(el)
+        else:
+            existing[path] = el
+    for fn, g in wanted.items():
+        el = existing.get(fn)
+        if el is None:
+            el = ET.SubElement(root, "game")
+            ET.SubElement(el, "path").text = "./" + fn
+        name_el = el.find("name")
+        if name_el is None:
+            name_el = ET.SubElement(el, "name")
+        name_el.text = g.title
+    ET.indent(tree)
+    tree.write(gl_path, encoding="utf-8", xml_declaration=True)
+
+
+# ------------------------------------------------------------------ main ----
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--offline", action="store_true", help="never download art or metadata")
+    ap.add_argument("--no-esde", action="store_true", help="skip writing ES-DE stubs/gamelists")
+    args = ap.parse_args()
+    net = not args.offline
+
+    scanners = [
+        (lambda: scan_steam(net), ["steam"]),
+        (scan_heroic, ["epic", "gog", "amazon"]),
+        (scan_lutris, ["lutris"]),
+        (scan_roms, ["retro"]),
+        (builtin_apps, ["apps"]),
+        (scan_custom, ["ports"]),
+    ]
+    found: dict[str, list[Game]] = {}
+    failed: set[str] = set()
+    for scanner, systems in scanners:
+        try:
+            for g in scanner():
+                found.setdefault(g.system, []).append(g)
+        except Exception as e:  # noqa: BLE001
+            log(f"{systems} scan failed: {e}; keeping previous entries")
+            failed.update(systems)
+
+    prev = load_json(DATA / "library.json") or {}
+    keep = {"games": [e for e in prev.get("games", []) if e.get("system") in failed]}
+    games = [g for s, gs in found.items() if s != "apps" for g in gs]
+    write_library(games, found.get("apps", []), net, keep)
+
+    if not args.no_esde:
+        for system in STORE_SYSTEMS:
+            if system not in failed:
+                publish_esde(system, found.get(system, []))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

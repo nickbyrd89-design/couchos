@@ -1,0 +1,1447 @@
+#!/usr/bin/env python3
+"""
+couch-ui: local service behind the Foxhaven front end. Listens on 127.0.0.1 only.
+
+Library & play
+  GET  /api/config  /api/library  /api/status
+  POST /api/launch {id}   /api/quit   /api/favorite {id}   /api/refresh
+Settings
+  GET  /api/wifi                 POST /api/wifi/connect {ssid,password}  /api/wifi/radio {on}  /api/wifi/forget {ssid}
+  GET  /api/bt                   POST /api/bt/scan  /api/bt/pair {mac}  /api/bt/remove {mac}  /api/bt/radio {on}
+  GET  /api/audio                POST /api/audio {sink?, volume?, mute?}
+  GET  /api/display              POST /api/display {res, refresh, hdr, vrr}   (applies on /api/session/restart)
+  GET  /api/system  /api/timezones  /api/update
+  POST /api/timezone {tz}  /api/update  /api/frontend {name}  /api/session/restart  /api/power {action}
+
+Your programs (Apps menu, PC Ports)
+  GET  /api/custom  /api/custom/candidates  /api/custom/images  /api/custom/job  /api/thumb?p=
+  POST /api/custom {action: add|extract|rename|kind|art|remove|open, ...}   /api/apps/discord {install}
+
+Players
+  GET  /api/pads                 POST /api/pads/mode {assign}  /api/pads/assign {key, slot}  /api/pads/identify {key}
+                                      /api/pads/forget {key}  /api/pads/order {on}  /api/players/name {slot, name}
+
+Controller quit: while a game runs, hold Select+Start (or the Guide button) for ~1.5 s.
+"""
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+HOME = Path.home()
+UI_DIR = Path(os.environ.get("COUCH_UI_DIR", "/usr/share/couchos/ui")).resolve()
+DATA = Path(os.environ.get("COUCH_DATA", HOME / ".local/share/couchos"))
+ART = (DATA / "art").resolve()
+STATE = HOME / ".local/state/couchos"
+CONF = Path(os.environ.get("COUCH_CONF", "/etc/couchos/couchos.conf"))
+USER_CONF = Path(os.environ.get("COUCH_USER_CONF", HOME / ".config/couchos/couchos.conf"))
+BIN = Path(os.environ.get("COUCH_BIN", "/usr/local/bin"))
+UPDATE_LOG = Path(os.environ.get("COUCH_UPDATE_LOG", "/var/log/couchos-update.log"))
+UPDATE_STATE = Path(os.environ.get("COUCH_STATE_DIR", "/var/lib/couchos"))
+NEWS_FEED = os.environ.get("COUCH_NEWS_FEED", "https://archlinux.org/feeds/news/")
+LIVE = Path("/run/archiso").exists()
+PORT = int(os.environ.get("COUCH_UI_PORT", "7777"))
+VERSION = "0.3"
+
+sys.path.insert(0, os.environ.get("COUCH_LIB", "/usr/lib/couchos"))
+from pads import SLOTS, PadManager  # noqa: E402
+
+MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$", re.I)
+lock = threading.Lock()
+running = {"id": None, "title": None, "since": 0, "proc": None, "launch": None}
+jobs = {"update": None, "backup": None}
+BACKUP_LOG = Path(os.environ.get("COUCH_BACKUP_LOG", "/var/log/couchos-backup.log"))
+syncing = {"on": False}
+_status_cache = {"t": 0, "v": {}}
+
+
+# ------------------------------------------------------------------ utils ----
+def sh(args: list[str], timeout: float = 15) -> tuple[int, str]:
+    """Run a command without a shell. Returns (rc, combined output)."""
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except FileNotFoundError:
+        return 127, f"{args[0]} not installed"
+    except subprocess.TimeoutExpired:
+        return 124, "timed out"
+
+
+def parse_conf(p: Path) -> dict:
+    out = {}
+    try:
+        for line in p.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            try:
+                v = shlex.split(v)[0] if v.strip() else ""
+            except ValueError:
+                v = v.strip().strip('"')
+            out[k.strip()] = v
+    except OSError:
+        pass
+    return out
+
+
+def read_conf() -> dict:
+    return {**parse_conf(CONF), **parse_conf(USER_CONF)}
+
+
+def write_user_conf(updates: dict):
+    cur = parse_conf(USER_CONF)
+    cur.update({k: str(v) for k, v in updates.items()})
+    USER_CONF.parent.mkdir(parents=True, exist_ok=True)
+    tmp = USER_CONF.with_suffix(".tmp")
+    tmp.write_text("# Written by Foxhaven settings. Overrides /etc/couchos/couchos.conf\n" +
+                   "".join(f"{k}={shlex.quote(v)}\n" for k, v in sorted(cur.items())))
+    tmp.replace(USER_CONF)
+
+
+def player_names() -> list[str]:
+    raw = [n.strip() for n in read_conf().get("COUCH_PLAYERS", "").split(",")]
+    return [(raw[i] if i < len(raw) and raw[i] else f"Player {i + 1}") for i in range(SLOTS)]
+
+
+def ordering_enabled() -> bool:
+    return read_conf().get("COUCH_PAD_ORDER", "1") != "0"
+
+
+def load(p: Path, default):
+    try:
+        return json.loads(p.read_text())
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def history() -> dict:
+    return load(DATA / "history.json", {})
+
+
+def save_history(h: dict):
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = DATA / "history.json.tmp"
+    tmp.write_text(json.dumps(h))
+    tmp.replace(DATA / "history.json")
+
+
+# ---------------------------------------------------------------- library ----
+def library() -> dict:
+    lib = load(DATA / "library.json", {"games": [], "apps": []})
+    h = history()
+    for g in lib.get("games", []):
+        rec = h.get(g["id"])
+        if rec:
+            g["lastPlayed"] = rec.get("last", 0) * 1000
+            g["playCount"] = rec.get("count", 0)
+            g["favorite"] = bool(rec.get("fav"))
+    return lib
+
+
+def find_entry(entry_id: str):
+    lib = load(DATA / "library.json", {"games": [], "apps": []})
+    for e in lib.get("games", []) + lib.get("apps", []):
+        if e.get("id") == entry_id:
+            return e
+    return None
+
+
+def run_sync(quick: bool = False):
+    """quick: no downloads and no ES-DE files, so menu edits show up within a second or two."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    syncing["on"] = True
+    try:
+        rc, out = sh([str(BIN / "couch-sync")] + (["--offline", "--no-esde"] if quick else []), timeout=600)
+    finally:
+        syncing["on"] = False
+    with (STATE / "sync.log").open("a") as f:
+        f.write(out)
+    return rc == 0
+
+
+def wants_ordering(launch_spec: dict) -> bool:
+    """Steam reads controllers itself (hidraw) and keeps its own order, so leave Steam alone."""
+    if not ordering_enabled():
+        return False
+    if launch_spec.get("TYPE") == "steam":
+        return False
+    return not (launch_spec.get("TYPE") == "cmd" and "steam" in launch_spec.get("CMD", ""))
+
+
+def run_game(entry: dict):
+    stub_dir = STATE / "launch"
+    stub_dir.mkdir(parents=True, exist_ok=True)
+    stub = stub_dir / "current.couch"
+    stub.write_text("".join(f"{k}={v}\n" for k, v in entry["launch"].items()))
+    env = dict(os.environ)
+    ordered = wants_ordering(entry["launch"])
+    if ordered:
+        # Present controllers to the game in player order; stop SDL bypassing that via hidraw
+        PADS.set_ordering(True)
+        env["SDL_JOYSTICK_HIDAPI"] = "0"
+        ra = stub_dir / "retroarch-players.cfg"
+        ra.write_text(PADS.retroarch_cfg())
+        env["COUCH_RA_PLAYERS"] = str(ra)
+    # Full CPU power while playing (power-profiles-daemon); back to balanced afterwards
+    threading.Thread(target=lambda: admin("profile", "performance", timeout=10), daemon=True).start()
+    try:
+        # own process group, so "quit game" can stop everything the game spawned
+        proc = subprocess.Popen([str(BIN / "couch-launch"), str(stub)], start_new_session=True, env=env)
+        with lock:
+            running["proc"] = proc
+        proc.wait()
+    finally:
+        if ordered:
+            PADS.set_ordering(False)
+        threading.Thread(target=lambda: admin("profile", "balanced", timeout=10), daemon=True).start()
+        with lock:
+            running.update(id=None, title=None, since=0, proc=None, launch=None)
+        # store apps (Heroic, Steam Big Picture, Lutris) may have installed games: rescan
+        if entry["id"].startswith("app-"):
+            run_sync()
+
+
+def launch(entry_id: str) -> tuple[int, dict]:
+    entry = find_entry(entry_id)
+    if not entry:
+        return 404, {"error": "unknown id"}
+    with lock:
+        if running["id"]:
+            return 409, {"error": "already running", "title": running["title"]}
+        running.update(id=entry_id, title=entry["title"], since=time.time(), launch=entry["launch"])
+    if not entry_id.startswith("app-"):
+        h = history()
+        rec = h.setdefault(entry_id, {"count": 0})
+        rec["count"] = rec.get("count", 0) + 1
+        rec["last"] = int(time.time())
+        save_history(h)
+    threading.Thread(target=run_game, args=(entry,), daemon=True).start()
+    return 200, {"ok": True}
+
+
+def quit_game() -> bool:
+    with lock:
+        proc, launch_spec = running["proc"], running["launch"]
+    if not proc:
+        return False
+    if launch_spec and launch_spec.get("TYPE") == "steam":
+        # Steam games are children of the Steam client, not of couch-launch
+        sh(["pkill", "-TERM", "-f", f"AppId={launch_spec.get('ID')}( |$)"])
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+
+    def reaper():
+        time.sleep(4)
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if launch_spec and launch_spec.get("TYPE") == "steam":
+                sh(["pkill", "-KILL", "-f", f"AppId={launch_spec.get('ID')}( |$)"])
+    threading.Thread(target=reaper, daemon=True).start()
+    return True
+
+
+def toggle_favorite(entry_id: str) -> bool:
+    h = history()
+    rec = h.setdefault(entry_id, {"count": 0})
+    rec["fav"] = not rec.get("fav")
+    save_history(h)
+    return rec["fav"]
+
+
+# ------------------------------------------------------------------ status ----
+def _gpu_cards() -> list[Path]:
+    """DRM devices with their sysfs 'device' dir, discrete/busiest first."""
+    cards = [c for c in sorted(Path("/sys/class/drm").glob("card[0-9]")) if (c / "device").exists()]
+    return sorted(cards, key=lambda c: not (c / "device" / "gpu_busy_percent").exists())
+
+
+_net = {"rate": 0.0}
+
+
+def net_watch():
+    """Average download rate, so auto-sleep never interrupts a Steam/Heroic download or update."""
+    def total():
+        n = 0
+        for d in Path("/sys/class/net").glob("*"):
+            if d.name == "lo":
+                continue
+            try:
+                n += int((d / "statistics/rx_bytes").read_text())
+            except (OSError, ValueError):
+                pass
+        return n
+    prev, t0 = total(), time.time()
+    while True:
+        time.sleep(10)
+        cur, t1 = total(), time.time()
+        rate = max(0, cur - prev) / max(1e-3, t1 - t0)
+        _net["rate"] = 0.6 * _net["rate"] + 0.4 * rate        # smoothed bytes/s
+        prev, t0 = cur, t1
+
+
+def busy_reason() -> str | None:
+    if jobs["update"] and jobs["update"].poll() is None:
+        return "System update running"
+    if jobs["backup"] and jobs["backup"].poll() is None:
+        return "Backing up the system"
+    if syncing["on"]:
+        return "Refreshing library"
+    if _net["rate"] > 300_000:
+        return "Downloading"
+    return None
+
+
+def gpu_status() -> dict:
+    now = time.time()
+    if now - _status_cache["t"] < 1.5:
+        return _status_cache["v"]
+    v = {"gpuTemp": None, "gpuLoad": None, "fan": None}
+    num = lambda s: int(float(s)) if re.fullmatch(r"\d+(\.\d+)?", s.strip()) else None  # noqa: E731
+    # NVIDIA proprietary driver
+    if shutil.which("nvidia-smi"):
+        rc, out = sh(["nvidia-smi", "--query-gpu=temperature.gpu,utilization.gpu,fan.speed", "--format=csv,noheader,nounits"], 3)
+        if rc == 0 and out.strip():
+            parts = (out.strip().splitlines()[0].split(",") + ["", "", ""])[:3]
+            v = {"gpuTemp": num(parts[0]), "gpuLoad": num(parts[1]), "fan": num(parts[2])}
+    # AMD / Intel / nouveau: the kernel's sysfs
+    if v["gpuTemp"] is None and v["gpuLoad"] is None:
+        for card in _gpu_cards():
+            dev = card / "device"
+            try:
+                busy = dev / "gpu_busy_percent"                       # amdgpu
+                if busy.exists():
+                    v["gpuLoad"] = num(busy.read_text())
+                for hw in sorted(dev.glob("hwmon/hwmon*")):
+                    t = hw / "temp1_input"
+                    if t.exists() and v["gpuTemp"] is None:
+                        v["gpuTemp"] = int(t.read_text()) // 1000
+                    pwm = hw / "pwm1"
+                    if pwm.exists() and v["fan"] is None:
+                        v["fan"] = round(int(pwm.read_text()) * 100 / 255)
+            except (OSError, ValueError):
+                continue
+            if v["gpuTemp"] is not None or v["gpuLoad"] is not None:
+                break
+    # Last resort: CPU package temperature (APUs, Intel graphics)
+    if v["gpuTemp"] is None:
+        for hw in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+            try:
+                if (hw / "name").read_text().strip() in ("k10temp", "coretemp", "zenpower"):
+                    v["gpuTemp"] = int((hw / "temp1_input").read_text()) // 1000
+                    break
+            except (OSError, ValueError):
+                continue
+    _status_cache.update(t=now, v=v)
+    return v
+
+
+def gpu_description() -> tuple[str, str]:
+    """(names, driver) for Settings → System."""
+    rc, out = sh(["lspci", "-mm"], 4)
+    names = []
+    for line in out.splitlines() if rc == 0 else []:
+        parts = shlex.split(line)
+        if len(parts) >= 4 and re.search(r"VGA|3D|Display", parts[1]):
+            vendor = re.sub(r"\s*(Corporation|Technologies Inc|\[AMD/ATI\]|Advanced Micro Devices, Inc\.)", "", parts[2]).strip()
+            names.append(f"{vendor} {parts[3]}".strip())
+    rc, out = sh(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], 4) if shutil.which("nvidia-smi") else (1, "")
+    if rc == 0 and out.strip():
+        driver = "NVIDIA " + out.strip().splitlines()[0]
+    else:
+        rc, out = sh(["pacman", "-Q", "mesa"], 4)
+        driver = ("Mesa " + out.split()[1].split("-")[0]) if rc == 0 and len(out.split()) > 1 else ""
+    return " + ".join(names), driver
+
+
+# ---------------------------------------------------------------- network ----
+def nm_split(line: str) -> list[str]:
+    """Split nmcli -t output on unescaped colons."""
+    parts, cur, esc = [], "", False
+    for ch in line:
+        if esc:
+            cur += ch
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ":":
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    return parts
+
+
+def wifi_state(rescan: bool) -> dict:
+    rc, radio = sh(["nmcli", "-t", "radio", "wifi"])
+    if rc == 127:
+        return {"available": False, "error": "NetworkManager not installed"}
+    out = {"available": True, "enabled": radio.strip() == "enabled", "networks": [], "wired": None, "ip": local_ip()}
+    rc, devs = sh(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"])
+    for line in devs.splitlines():
+        p = nm_split(line)
+        if len(p) >= 4 and p[1] == "ethernet" and p[2].startswith("connected"):
+            out["wired"] = p[3] or p[0]
+    if out["enabled"]:
+        rc, lst = sh(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list",
+                      "--rescan", "yes" if rescan else "auto"], 25)
+        seen = {}
+        for line in lst.splitlines():
+            p = nm_split(line)
+            if len(p) < 4 or not p[1]:
+                continue
+            n = {"ssid": p[1], "signal": int(p[2] or 0), "secure": p[3] not in ("", "--"), "active": p[0].strip() == "*"}
+            if p[1] not in seen or n["active"] or n["signal"] > seen[p[1]]["signal"]:
+                seen[p[1]] = n
+        out["networks"] = sorted(seen.values(), key=lambda n: (not n["active"], -n["signal"]))
+        rc, saved = sh(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"])
+        names = {nm_split(l)[0] for l in saved.splitlines() if l.endswith(":802-11-wireless") or ":wifi" in l}
+        for n in out["networks"]:
+            n["saved"] = n["ssid"] in names
+    return out
+
+
+def local_ip() -> str:
+    rc, out = sh(["ip", "-4", "-o", "addr", "show", "scope", "global"])
+    m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
+    return m.group(1) if m else ""
+
+
+def wifi_connect(ssid: str, password: str) -> tuple[int, dict]:
+    if not ssid or len(ssid) > 64:
+        return 400, {"error": "bad ssid"}
+    args = ["nmcli", "device", "wifi", "connect", ssid]
+    if password:
+        args += ["password", password]
+    rc, out = sh(args, 45)
+    if rc != 0:
+        msg = "Wrong password?" if "Secrets were required" in out or "802-1X" in out or "password" in out.lower() else out.strip()[-160:]
+        return 400, {"error": msg or "connection failed"}
+    return 200, {"ok": True, "ip": local_ip()}
+
+
+# -------------------------------------------------------------- bluetooth ----
+def bt_devices() -> list[dict]:
+    rc, out = sh(["bluetoothctl", "devices"])
+    devs = []
+    for line in out.splitlines():
+        m = re.match(r"Device ([0-9A-F:]{17}) (.*)", line.strip(), re.I)
+        if not m:
+            continue
+        mac, name = m.group(1), m.group(2)
+        _, info = sh(["bluetoothctl", "info", mac], 5)
+        get = lambda k: (re.search(rf"^\s*{k}: (.*)$", info, re.M) or [None, ""])[1].strip()  # noqa: E731
+        devs.append({"mac": mac, "name": get("Alias") or name, "paired": get("Paired") == "yes",
+                     "connected": get("Connected") == "yes", "icon": get("Icon")})
+    devs.sort(key=lambda d: (not d["connected"], not d["paired"], "gaming" not in d["icon"], d["name"].lower()))
+    return devs
+
+
+def bt_state() -> dict:
+    rc, show = sh(["bluetoothctl", "show"], 5)
+    if rc == 127:
+        return {"available": False, "error": "bluez not installed"}
+    if "No default controller" in show or not show.strip():
+        return {"available": False, "error": "No Bluetooth adapter found"}
+    return {"available": True, "powered": "Powered: yes" in show, "devices": bt_devices()}
+
+
+def bt_pair(mac: str) -> tuple[int, dict]:
+    if not MAC_RE.match(mac or ""):
+        return 400, {"error": "bad address"}
+    sh(["bluetoothctl", "--timeout", "25", "pair", mac], 30)
+    sh(["bluetoothctl", "trust", mac], 8)
+    rc, out = sh(["bluetoothctl", "--timeout", "15", "connect", mac], 20)
+    ok = "Connection successful" in out or any(d["mac"] == mac and d["connected"] for d in bt_devices())
+    return (200, {"ok": True}) if ok else (400, {"error": "Couldn't connect. Put the device in pairing mode and try again."})
+
+
+# ------------------------------------------------------------------ audio ----
+def audio_state() -> dict:
+    rc, out = sh(["wpctl", "status"], 5)
+    if rc != 0:
+        return {"available": False, "error": "PipeWire not running"}
+    sinks, in_audio, in_sinks = [], False, False
+    for raw in out.splitlines():
+        line = raw.replace("│", " ").replace("├", " ").replace("└", " ").replace("─", " ")
+        s = line.strip()
+        if s.startswith("Audio"):
+            in_audio = True
+            continue
+        if s.startswith("Video") or s.startswith("Settings"):
+            in_audio = False
+        if in_audio and s.startswith("Sinks:"):
+            in_sinks = True
+            continue
+        if in_sinks:
+            if not s or s.endswith(":"):
+                in_sinks = False
+                continue
+            m = re.match(r"(\*)?\s*(\d+)\.\s+(.+?)(?:\s+\[vol:\s*([\d.]+)(\s+MUTED)?\])?$", s)
+            if m:
+                sinks.append({"id": int(m.group(2)), "name": m.group(3).strip(), "default": bool(m.group(1))})
+    rc, vol = sh(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], 5)
+    m = re.search(r"Volume:\s*([\d.]+)", vol)
+    return {"available": True, "sinks": sinks, "volume": round(float(m.group(1)) * 100) if m else None, "muted": "MUTED" in vol}
+
+
+def audio_set(b: dict) -> tuple[int, dict]:
+    if "sink" in b:
+        sh(["wpctl", "set-default", str(int(b["sink"]))])
+    if "volume" in b:
+        v = max(0, min(100, int(b["volume"])))
+        sh(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{v / 100:.2f}"])
+    if "mute" in b:
+        sh(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if b["mute"] else "0"])
+    return 200, audio_state()
+
+
+# ---------------------------------------------------------------- display ----
+def display_state() -> dict:
+    modes, connector = [], None
+    for st in sorted(Path("/sys/class/drm").glob("card*-*/status")):
+        try:
+            if st.read_text().strip() != "connected":
+                continue
+            ms = [m for m in (st.parent / "modes").read_text().split() if re.fullmatch(r"\d+x\d+", m)]
+            connector = st.parent.name.split("-", 1)[1]
+            for m in ms:
+                if m not in modes:
+                    modes.append(m)
+            break
+        except OSError:
+            continue
+    modes.sort(key=lambda m: -int(m.split("x")[0]) * int(m.split("x")[1]))
+    c = read_conf()
+    return {"connector": connector, "modes": modes or ["3840x2160", "2560x1440", "1920x1080", "1280x720"],
+            "refreshes": [60, 75, 120, 144, 165],
+            "res": c.get("COUCH_RES", "auto"), "refresh": c.get("COUCH_REFRESH", "auto"),
+            "hdr": c.get("COUCH_HDR", "0") == "1", "vrr": c.get("COUCH_VRR", "0") == "1"}
+
+
+def display_set(b: dict) -> tuple[int, dict]:
+    upd = {}
+    if "res" in b:
+        if b["res"] != "auto" and not re.fullmatch(r"\d{3,5}x\d{3,5}", str(b["res"])):
+            return 400, {"error": "bad resolution"}
+        upd["COUCH_RES"] = b["res"]
+    if "refresh" in b:
+        if b["refresh"] != "auto" and not str(b["refresh"]).isdigit():
+            return 400, {"error": "bad refresh"}
+        upd["COUCH_REFRESH"] = b["refresh"]
+    for key, conf in (("hdr", "COUCH_HDR"), ("vrr", "COUCH_VRR")):
+        if key in b:
+            upd[conf] = "1" if b[key] else "0"
+    write_user_conf(upd)
+    return 200, display_state()
+
+
+def restart_session():
+    # couch-session loops gamescope; ending it restarts the interface with new settings
+    def go():
+        time.sleep(0.5)
+        sh(["pkill", "-u", str(os.getuid()), "-x", "gamescope"])
+        sh(["pkill", "-u", str(os.getuid()), "-x", "gamescope-wl"])
+        sh(["pkill", "-u", str(os.getuid()), "-x", "cage"])
+    threading.Thread(target=go, daemon=True).start()
+
+
+# ----------------------------------------------------------------- system ----
+def system_info() -> dict:
+    gname, gdrv = gpu_description()
+    gpu_run = load(Path("/run/couchos/gpu.json"), {})
+    du = shutil.disk_usage(str(HOME))
+    rc, tz = sh(["timedatectl", "show", "-p", "Timezone", "--value"], 4)
+    try:
+        up = float(Path("/proc/uptime").read_text().split()[0])
+    except OSError:
+        up = 0
+    return {
+        "version": VERSION, "kernel": os.uname().release, "hostname": os.uname().nodename,
+        "gpu": gname, "driver": gdrv, "ip": local_ip(), "timezone": tz.strip() if rc == 0 else "",
+        "diskFreeGB": round(du.free / 1e9), "diskTotalGB": round(du.total / 1e9), "uptimeH": round(up / 3600, 1),
+        "frontend": read_conf().get("COUCH_FRONTEND", "") or "foxhaven",
+        "gpuMode": gpu_run.get("mode", "full"), "bc250": bool(gpu_run.get("bc250")),
+        "backupKernel": "-lts" in os.uname().release,
+        "kernelChoice": (UPDATE_STATE / "kernel-choice").read_text().strip() if (UPDATE_STATE / "kernel-choice").exists() else "main",
+        "kernelAuto": (UPDATE_STATE / "kernel-auto").exists(),
+        "rebootPending": reboot_pending(), "live": LIVE,
+        "lastUpdate": last_update().get("time"),
+        "powerProfile": (sh(["powerprofilesctl", "get"], 3)[1].strip() if shutil.which("powerprofilesctl") else ""),
+        "bc250Governor": gpu_run.get("governor"),
+    }
+
+
+def timezones() -> list[str]:
+    rc, out = sh(["timedatectl", "list-timezones"], 5)
+    return [t for t in out.split() if "/" in t] if rc == 0 else []
+
+
+def admin(*args, timeout=30) -> tuple[int, str]:
+    return sh(["sudo", "-n", str(BIN / "couch-admin"), *args], timeout)
+
+
+def boot_time() -> float:
+    try:
+        return time.time() - float(Path("/proc/uptime").read_text().split()[0])
+    except OSError:
+        return 0.0
+
+
+def last_update() -> dict:
+    return load(UPDATE_STATE / "last-update.json", {})
+
+
+def reboot_pending() -> bool:
+    """A finished update changed the kernel/drivers/graphics since this boot, or the running
+    kernel's modules are gone (new devices wouldn't work until a restart)."""
+    lu = last_update()
+    if lu.get("needsReboot") and lu.get("time", 0) > boot_time():
+        return True
+    return not Path(f"/usr/lib/modules/{os.uname().release}").exists() and not LIVE
+
+
+def arch_news(since: float) -> list[dict]:
+    """Arch news posts newer than `since`. Some ask for manual steps before updating."""
+    import email.utils
+    import urllib.request
+    import xml.etree.ElementTree as ET
+    try:
+        with urllib.request.urlopen(NEWS_FEED, timeout=10) as r:
+            root = ET.fromstring(r.read())
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    for item in root.iter("item"):
+        try:
+            when = email.utils.parsedate_to_datetime(item.findtext("pubDate") or "").timestamp()
+        except (TypeError, ValueError):
+            continue
+        if when > since:
+            out.append({"title": (item.findtext("title") or "").strip(), "date": int(when),
+                        "link": (item.findtext("link") or "").strip()})
+    return sorted(out, key=lambda n: -n["date"])[:6]
+
+
+_updates = {"busy": False}
+
+
+def check_updates(force: bool = False) -> dict:
+    """Pending updates via checkupdates (uses a private copy of the package database, so it
+    never causes a partial upgrade) plus Arch news since the last update. Cached 6 hours."""
+    cache = DATA / "updates.json"
+    if LIVE:
+        return {"live": True}
+    cur = load(cache, {})
+    if not force and time.time() - cur.get("time", 0) < 6 * 3600:
+        return cur
+    if _updates["busy"]:
+        return {**cur, "checking": True}
+    _updates["busy"] = True
+    try:
+        rc, out = sh(["checkupdates", "--nocolor"], 180)
+        if rc == 0:
+            pkgs = [l.strip() for l in out.splitlines() if "->" in l]
+            err = None
+        elif rc == 2:
+            pkgs, err = [], None
+        else:
+            pkgs, err = [], (out.strip().splitlines() or ["could not check"])[-1][:160]
+        since = last_update().get("time") or time.time() - 30 * 86400
+        res = {"time": int(time.time()), "count": len(pkgs), "packages": pkgs[:60], "error": err,
+               "news": arch_news(since)}
+        DATA.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(res))
+        return res
+    finally:
+        _updates["busy"] = False
+
+
+def update_watch():
+    """Check for updates a couple of minutes after boot, then twice a day. Never installs."""
+    time.sleep(120)
+    while True:
+        try:
+            check_updates(force=True)
+        except Exception as e:  # noqa: BLE001
+            print("update check failed:", e, flush=True)
+        time.sleep(12 * 3600)
+
+
+def start_update(extra: str | None = None) -> tuple[int, dict]:
+    if LIVE:
+        return 400, {"error": "This is the live USB. Install to disk to get updates."}
+    if running["id"]:
+        return 409, {"error": "Close the game first."}
+    if jobs["update"] and jobs["update"].poll() is None:
+        return 409, {"error": "already updating"}
+    cmd = ["sudo", "-n", str(BIN / "couch-admin"), "update"] + (["--add", extra] if extra else [])
+    jobs["update"] = subprocess.Popen(cmd,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return 200, {"ok": True}
+
+
+def update_state() -> dict:
+    p = jobs["update"]
+    try:
+        lines = UPDATE_LOG.read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    # only this run's part of the log
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].startswith("== Update started"):
+            lines = lines[i:]
+            break
+    phase = next((l[len("== PHASE: "):-3] for l in reversed(lines) if l.startswith("== PHASE: ")), "")
+    running_now = bool(p and p.poll() is None)
+    rc = None if not p or running_now else p.returncode
+    lu = last_update()
+    if not running_now and rc == 0:
+        # the update changed things: forget the cached "N available"
+        (DATA / "updates.json").unlink(missing_ok=True)
+    return {"running": running_now, "rc": rc, "phase": phase,
+            "log": [l for l in lines if not l.startswith("== PHASE")][-12:],
+            "needsReboot": bool(lu.get("needsReboot")) and not running_now, "changed": lu.get("changed", 0)}
+
+
+# ---------------------------------------------------------------- backups ----
+def backups_state() -> dict:
+    rc, out = sh([str(BIN / "couch-backup"), "list"], 20)
+    try:
+        d = json.loads(out)
+    except json.JSONDecodeError:
+        d = {"ready": False, "snapshots": [], "error": out.strip()[-200:]}
+    j = jobs["backup"]
+    d["running"] = bool(j and j.poll() is None)
+    d["lastRc"] = None if not j or d["running"] else j.returncode
+    return d
+
+
+def backup_job_state() -> dict:
+    d = backups_state()
+    try:
+        lines = BACKUP_LOG.read_text(errors="replace").splitlines()[-10:]
+    except OSError:
+        lines = []
+    return {"running": d["running"], "rc": d["lastRc"], "log": lines}
+
+
+# ------------------------------------------------------- your own programs ----
+# Programs, launchers and PC ports you download with Firefox. Stored in custom.json (part of the
+# system backups); couch-sync turns them into library entries, couch-launch runs them.
+CUSTOM = Path(os.environ.get("COUCH_CUSTOM", HOME / ".config/couchos/custom.json"))
+PROGRAMS = HOME / "Programs"
+WINPREFIX = HOME / "Games/Windows"
+SCAN_ROOTS = [HOME / "Downloads", PROGRAMS, HOME / "Games", HOME / "Desktop"]
+DESKTOP_DIRS = [HOME / ".local/share/applications", HOME / ".local/share/flatpak/exports/share/applications",
+                Path("/var/lib/flatpak/exports/share/applications"), Path("/usr/share/applications")]
+# CouchOS already shows these, or they're plumbing
+DESKTOP_SKIP = re.compile(r"^(firefox|thunar|discord|steam|lutris|retroarch|chromium|com\.moonlight_stream|"
+                          r"heroic|org\.es_de|es-de|xarchiver|nvidia-settings|org\.gnome|avahi|bssh|bvnc|qv4l2|"
+                          r"qvidcap|htop|vim|cmake|xdg|umu|zenity|thunar)", re.I)
+DESKTOP_CATS = {"Game", "Network", "AudioVideo", "Audio", "Video", "Graphics", "Chat", "InstantMessaging"}
+EXE_SKIP = re.compile(r"^(unins\d*|uninstall.*|.*crashhandler.*|.*crashpad.*|vc_?redist.*|dxsetup|dxwebsetup|"
+                      r"dotnet.*|ndp\d+.*|.*updater?)\.exe$", re.I)
+ARCHIVE_RE = re.compile(r"\.(zip|7z|rar|tar|tar\.gz|tgz|tar\.xz|txz|tar\.bz2|tar\.zst)$", re.I)
+IMAGE_RE = re.compile(r"\.(png|jpe?g|webp)$", re.I)
+TITLE_JUNK = re.compile(r"\b(x86[_-]?64|amd64|x64|win64|win32|linux|windows|appimage|portable|setup|installer|"
+                        r"release|final|v?\d+(\.\d+)+[a-z0-9.-]*|rc\d*|build\d*)\b", re.I)
+custom_job = {"thread": None, "result": None}
+
+
+def load_custom() -> list[dict]:
+    try:
+        d = json.loads(CUSTOM.read_text())
+        return [e for e in d.get("entries", []) if isinstance(e, dict) and e.get("id")]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def save_custom(entries: list[dict]):
+    CUSTOM.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CUSTOM.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"entries": entries}, indent=1))
+    tmp.replace(CUSTOM)
+
+
+def allowed_path(raw: str, desktop_ok: bool = False) -> Path | None:
+    """A file under the user's home (or a desktop entry from a system app folder), no tricks."""
+    if not isinstance(raw, str) or not raw or "\n" in raw or "\r" in raw or "\0" in raw:
+        return None
+    try:
+        p = Path(raw).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not p.is_file():
+        return None
+    home = HOME.resolve()
+    if p == home or home in p.parents:
+        return p
+    if desktop_ok and p.suffix == ".desktop" and any(p.parent == d.resolve() for d in DESKTOP_DIRS if d.exists()):
+        return p
+    return None
+
+
+def is_elf(p: Path) -> bool:
+    try:
+        with p.open("rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def run_type(p: Path) -> str | None:
+    n = p.name.lower()
+    if n.endswith(".appimage"):
+        return "appimage"
+    if n.endswith(".exe"):
+        return "windows"
+    if n.endswith(".sh"):
+        return "script"
+    if n.endswith(".desktop"):
+        return "desktop"
+    if ARCHIVE_RE.search(n):
+        return "archive"
+    # Linux programs: an ELF file with no extension, or the usual game-binary extensions
+    if (p.suffix == "" or p.suffix.lower() in (".x86_64", ".x86", ".bin", ".run", ".elf")) and is_elf(p):
+        return "native"
+    return None
+
+
+def nice_title(p: Path) -> str:
+    if p.suffix == ".desktop":
+        name = desktop_field(p, "Name")
+        if name:
+            return name[:60]
+    stem = p.name
+    for ext in (".AppImage", ".appimage", ".exe", ".EXE", ".sh", ".x86_64", ".bin", ".run"):
+        if stem.endswith(ext):
+            stem = stem[: -len(ext)]
+    t = TITLE_JUNK.sub(" ", stem)                     # versions still have their dots here
+    t = re.sub(r"[_.]+|(?<=\w)-(?=\w)", " ", t)
+    t = re.sub(r"\s+", " ", t).strip(" -") or stem
+    if t.islower():
+        t = t.title()
+    return t[:60]
+
+
+def desktop_field(p: Path, key: str) -> str:
+    try:
+        sect = ""
+        for line in p.read_text(errors="replace").splitlines():
+            if line.startswith("["):
+                sect = line.strip()
+            elif sect == "[Desktop Entry]" and line.startswith(key + "="):
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def where(p: Path) -> str:
+    c = WINPREFIX / "drive_c"
+    if c in p.parents:
+        return "Windows C: drive"
+    try:
+        return "~/" + str(p.parent.relative_to(HOME))
+    except ValueError:
+        return str(p.parent)
+
+
+def scan_candidates() -> dict:
+    """Things that could go in the menu: newest downloads first, then installed apps."""
+    added = {e.get("file") for e in load_custom()}
+    files, seen, budget = [], set(), [20000]
+    win_c = (WINPREFIX / "drive_c").resolve() if (WINPREFIX / "drive_c").exists() else None
+
+    def walk(d: Path, depth: int):
+        if depth < 0 or budget[0] <= 0:
+            return
+        try:
+            it = list(os.scandir(d))
+        except OSError:
+            return
+        for de in it:
+            budget[0] -= 1
+            if de.name.startswith("."):
+                continue
+            pth = Path(de.path)
+            try:
+                if de.is_dir(follow_symlinks=False):
+                    if pth == WINPREFIX:
+                        # inside the Windows C: drive only look where programs get installed
+                        if win_c:
+                            for sub in ("Program Files", "Program Files (x86)", "Games",
+                                        "users/steamuser/AppData/Local/Programs"):
+                                walk(win_c / sub, 4)
+                        continue
+                    walk(pth, depth - 1)
+                elif de.is_file(follow_symlinks=False):
+                    t = run_type(pth)
+                    if not t or (t == "windows" and EXE_SKIP.match(de.name)):
+                        continue
+                    rp = str(pth.resolve())
+                    if rp in seen:
+                        continue
+                    seen.add(rp)
+                    st = de.stat()
+                    files.append({"path": rp, "name": de.name, "where": where(pth), "run": t,
+                                  "size": st.st_size, "mtime": int(st.st_mtime), "added": rp in added,
+                                  "title": nice_title(pth)})
+            except OSError:
+                continue
+
+    for root in SCAN_ROOTS:
+        if root.exists():
+            walk(root, 4)
+    files.sort(key=lambda f: -f["mtime"])
+    apps = []
+    for d in DESKTOP_DIRS:
+        try:
+            entries = sorted(d.glob("*.desktop"))
+        except OSError:
+            continue
+        for f in entries:
+            if DESKTOP_SKIP.match(f.name) or str(f.resolve()) in seen:
+                continue
+            if desktop_field(f, "Type") != "Application" or desktop_field(f, "NoDisplay").lower() == "true":
+                continue
+            cats = set(filter(None, desktop_field(f, "Categories").split(";")))
+            if d == Path("/usr/share/applications") and not cats & DESKTOP_CATS:
+                continue
+            rp = str(f.resolve())
+            seen.add(rp)
+            apps.append({"path": rp, "name": f.name, "where": "Installed", "run": "desktop", "size": 0, "mtime": 0,
+                         "added": rp in added, "title": nice_title(f)})
+    return {"files": files[:200], "apps": apps[:100], "umu": bool(shutil.which("umu-run"))}
+
+
+def scan_images() -> list[dict]:
+    out = []
+    for root in (HOME / "Downloads", HOME / "Pictures", PROGRAMS, HOME / "Games"):
+        if not root.exists():
+            continue
+        for dirpath, dirs, names in os.walk(root):
+            dirs[:] = [x for x in dirs if not x.startswith(".") and x != "Windows"]
+            if dirpath.count(os.sep) - str(root).count(os.sep) > 3:
+                dirs[:] = []
+            for n in names:
+                if IMAGE_RE.search(n):
+                    f = Path(dirpath) / n
+                    try:
+                        st = f.stat()
+                    except OSError:
+                        continue
+                    if st.st_size > 64 * 1024 * 1024:
+                        continue
+                    out.append({"path": str(f), "name": n, "where": where(f), "mtime": int(st.st_mtime)})
+    out.sort(key=lambda f: -f["mtime"])
+    return out[:120]
+
+
+def custom_state() -> dict:
+    out = []
+    for e in load_custom():
+        f = Path(e.get("file", ""))
+        out.append({**e, "exists": f.exists(), "where": where(f) if f.exists() else ""})
+    disc = shutil.which("discord") is not None
+    return {"entries": out, "umu": bool(shutil.which("umu-run")), "discord": disc}
+
+
+def extract_archive(src: Path) -> dict:
+    """Unpack into ~/Programs/<name>/ and list the programs found inside."""
+    import tarfile
+    import zipfile
+    stem = re.sub(r"\.(tar\.gz|tar\.xz|tar\.bz2|tar\.zst|tgz|txz|zip|7z|rar|tar)$", "", src.name, flags=re.I)
+    stem = re.sub(r"[^\w .()+-]", "_", stem).strip() or "program"
+    dest = PROGRAMS / stem
+    n = 2
+    while dest.exists():
+        dest = PROGRAMS / f"{stem} ({n})"
+        n += 1
+    free = shutil.disk_usage(HOME).free
+    if free < src.stat().st_size * 3 + 512 * 1024 * 1024:
+        return {"error": "Not enough free space to unpack this."}
+    PROGRAMS.mkdir(parents=True, exist_ok=True)
+    tmp = PROGRAMS / f".unpacking-{os.getpid()}-{int(time.time())}"
+    tmp.mkdir()
+    try:
+        name = src.name.lower()
+        if name.endswith(".zip"):
+            with zipfile.ZipFile(src) as z:
+                for info in z.infolist():
+                    z.extract(info, tmp)          # zipfile drops "../" and absolute paths
+                    mode = (info.external_attr >> 16) & 0o777
+                    if mode & 0o100:
+                        (tmp / info.filename).chmod(0o755)
+        elif re.search(r"\.(7z|rar)$", name):
+            rc, out = sh(["7z", "x", "-y", f"-o{tmp}", str(src)], timeout=3600)
+            if rc != 0:
+                raise RuntimeError(out.strip().splitlines()[-1] if out.strip() else "7z failed")
+        else:
+            with tarfile.open(src) as t:
+                t.extractall(tmp, filter="data")  # refuses links/paths that leave the folder
+        # a single top folder inside the archive becomes the program folder itself
+        kids = [k for k in tmp.iterdir()]
+        inner = kids[0] if len(kids) == 1 and kids[0].is_dir() else tmp
+        inner.rename(dest)
+        if inner is not tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+    except Exception as e:  # noqa: BLE001
+        shutil.rmtree(tmp, ignore_errors=True)
+        return {"error": f"Couldn't unpack it: {str(e)[:160]}"}
+    found = []
+    for dirpath, dirs, names in os.walk(dest):
+        if dirpath.count(os.sep) - str(dest).count(os.sep) > 4:
+            dirs[:] = []
+        for nm in names:
+            f = Path(dirpath) / nm
+            t = run_type(f)
+            if t and t not in ("archive", "desktop") and not (t == "windows" and EXE_SKIP.match(nm)):
+                found.append({"path": str(f), "name": nm, "where": where(f), "run": t, "title": nice_title(f),
+                              "added": False, "size": f.stat().st_size, "mtime": int(f.stat().st_mtime)})
+    found.sort(key=lambda f: (f["run"] == "script", f["path"].count("/"), f["name"].lower()))
+    return {"folder": str(dest), "where": where(dest / "x"), "found": found[:40]}
+
+
+def start_extract(raw: str) -> tuple[int, dict]:
+    src = allowed_path(raw)
+    if not src or run_type(src) != "archive":
+        return 400, {"error": "That isn't an archive in your folders."}
+    t = custom_job["thread"]
+    if t and t.is_alive():
+        return 409, {"error": "Already unpacking something."}
+
+    def work():
+        custom_job["result"] = extract_archive(src)
+    custom_job["result"] = None
+    custom_job["thread"] = threading.Thread(target=work, daemon=True)
+    custom_job["thread"].start()
+    return 200, {"ok": True}
+
+
+def extract_job_state() -> dict:
+    t = custom_job["thread"]
+    return {"running": bool(t and t.is_alive()), "result": custom_job["result"]}
+
+
+def add_custom(raw, kind, title=None) -> tuple[int, dict]:
+    p = allowed_path(raw, desktop_ok=True)
+    if not p:
+        return 400, {"error": "Only files in your own folders can be added."}
+    run = run_type(p)
+    if run == "archive":
+        return 400, {"error": "That's an archive. Unpack it first (Foxhaven offers to), then add the program inside."}
+    if not run:
+        return 400, {"error": "CouchOS can't run this kind of file. Programs are AppImages, Linux programs, "
+                              ".sh scripts, Windows .exe files or app shortcuts (.desktop)."}
+    if run == "windows" and not shutil.which("umu-run"):
+        return 400, {"error": "Windows programs need umu-launcher, which isn't installed."}
+    if kind not in ("game", "app"):
+        kind = "game"
+    if run in ("appimage", "native"):
+        try:
+            p.chmod(p.stat().st_mode | 0o100)
+        except OSError:
+            pass
+    entries = load_custom()
+    for e in entries:
+        if e.get("file") == str(p):
+            e["kind"] = kind
+            if title:
+                e["title"] = clean_title(title)
+            save_custom(entries)
+            run_sync(quick=True)
+            return 200, {"ok": True, "entry": e, "existed": True}
+    import hashlib
+    e = {"id": "cus-" + hashlib.sha1(str(p).encode()).hexdigest()[:10], "title": clean_title(title) or nice_title(p),
+         "kind": kind, "file": str(p), "run": run, "added": int(time.time())}
+    entries.append(e)
+    save_custom(entries)
+    run_sync(quick=True)
+    return 200, {"ok": True, "entry": e}
+
+
+def clean_title(t) -> str:
+    if not isinstance(t, str):
+        return ""
+    return re.sub(r"[\x00-\x1f\x7f]", "", t).strip()[:60]
+
+
+def custom_action(b: dict) -> tuple[int, dict]:
+    act = b.get("action")
+    if act == "add":
+        return add_custom(b.get("path"), b.get("kind"), b.get("title"))
+    if act == "extract":
+        return start_extract(b.get("path"))
+    entries = load_custom()
+    e = next((x for x in entries if x.get("id") == b.get("id")), None)
+    if not e:
+        return 404, {"error": "Not in the menu any more."}
+    if act == "rename":
+        t = clean_title(b.get("title"))
+        if not t:
+            return 400, {"error": "The name can't be empty."}
+        e["title"] = t
+    elif act == "kind":
+        if b.get("kind") not in ("game", "app"):
+            return 400, {"error": "bad kind"}
+        e["kind"] = b["kind"]
+    elif act == "art":
+        img = b.get("path")
+        if img:
+            ip = allowed_path(img)
+            if not ip or not IMAGE_RE.search(ip.name):
+                return 400, {"error": "Pick a picture (PNG, JPG or WebP) from your folders."}
+            e["art"] = str(ip)
+        else:
+            e.pop("art", None)
+        for old in ART.glob(f"{e['id']}-*"):   # couch-sync copies the new picture in
+            old.unlink(missing_ok=True)
+    elif act == "remove":
+        entries = [x for x in entries if x is not e]
+    elif act == "open":
+        f = Path(e.get("file", ""))
+        d = f.parent if f.parent.exists() else HOME
+        return launch_adhoc("app-files", "Files", f'thunar {shlex.quote(str(d))}')
+    else:
+        return 400, {"error": "unknown action"}
+    save_custom(entries)
+    run_sync(quick=True)
+    return 200, {"ok": True}
+
+
+def launch_adhoc(entry_id: str, title: str, cmd: str) -> tuple[int, dict]:
+    entry = {"id": entry_id, "title": title, "launch": {"TYPE": "cmd", "CMD": cmd, "DESKTOP": "1"}}
+    with lock:
+        if running["id"]:
+            return 409, {"error": "already running", "title": running["title"]}
+        running.update(id=entry_id, title=title, since=time.time(), launch=entry["launch"])
+    threading.Thread(target=run_game, args=(entry,), daemon=True).start()
+    return 200, {"ok": True}
+
+
+def discord_action(b: dict) -> tuple[int, dict]:
+    if b.get("install"):
+        return start_update(extra="discord")
+    if running["id"]:
+        return 409, {"error": "Close the running program first."}
+    rc, out = admin("app", "remove", "discord", timeout=300)
+    threading.Thread(target=run_sync, daemon=True).start()
+    return (200, {"ok": True}) if rc == 0 else (500, {"error": out.strip()[-200:] or "Couldn't remove Discord."})
+
+
+def image_file(raw: str):
+    p = allowed_path(raw)
+    return p if p and IMAGE_RE.search(p.name) else None
+
+
+def backup_action(b: dict) -> tuple[int, dict]:
+    act = b.get("action")
+    if act == "now":
+        if jobs["backup"] and jobs["backup"].poll() is None:
+            return 409, {"error": "a backup is already running"}
+        if jobs["update"] and jobs["update"].poll() is None:
+            return 409, {"error": "an update is running; it makes its own backup"}
+        jobs["backup"] = subprocess.Popen(["sudo", "-n", str(BIN / "couch-admin"), "backup", "now"],
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return 200, {"ok": True}
+    if act in ("pin", "unpin", "delete", "restore"):
+        sid = str(b.get("id", ""))
+        if not re.fullmatch(r"\d{8}-\d{6}|newest|proven", sid):
+            return 400, {"error": "bad backup id"}
+        if act == "restore" and running["id"]:
+            return 409, {"error": "Close the game first."}
+        rc, out = admin("backup", act, sid, timeout=120)
+        if rc != 0:
+            return 400, {"error": (out.strip().splitlines() or ["failed"])[-1].replace("ERROR: ", "")}
+        if act == "restore":
+            # the restore runs from a special boot; restart into it now
+            threading.Thread(target=lambda: (time.sleep(1.5), subprocess.Popen(["systemctl", "reboot"])), daemon=True).start()
+        return 200, backups_state()
+    if act == "size":
+        try:
+            gb = int(b.get("gb"))
+        except (TypeError, ValueError):
+            return 400, {"error": "bad size"}
+        if not 5 <= gb <= 500:
+            return 400, {"error": "between 5 and 500 GB"}
+        rc, out = admin("backup", "size", str(gb), timeout=900)
+        if rc != 0:
+            return 400, {"error": (out.strip().splitlines() or ["failed"])[-1].replace("ERROR: ", "")}
+        return 200, backups_state()
+    if act == "auto":
+        admin("backup", "auto", "on" if b.get("on") else "off")
+        return 200, backups_state()
+    return 400, {"error": "unknown action"}
+
+
+# ------------------------------------------------------------------- HTTP ----
+ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+
+
+class H(BaseHTTPRequestHandler):
+    server_version = "couch-ui"
+
+    def trusted(self, write: bool) -> bool:
+        """Only Foxhaven itself may use the API.
+        - Host must be our loopback address: stops DNS-rebinding pages from reaching us by name.
+        - Changes need the X-Couch header: a web page elsewhere (a store login page, a browser
+          tab in a launcher) can't add custom headers to a cross-site request without a CORS
+          preflight, which this server never approves."""
+        if self.headers.get("Host", "") not in ALLOWED_HOSTS:
+            return False
+        if write and self.headers.get("X-Couch") != "1":
+            return False
+        return True
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_json(self, code: int, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_file(self, path: Path, cache: str = "no-cache"):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+        self.send_header("Cache-Control", cache)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def body(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            b = json.loads(self.rfile.read(n) or b"{}")
+            return b if isinstance(b, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+
+    def do_GET(self):
+        if not self.trusted(write=False):
+            return self.send_error(403)
+        url = urlparse(self.path)
+        path = unquote(url.path)
+        q = url.query
+        routes = {
+            "/api/library": lambda: library(),
+            "/api/wifi": lambda: wifi_state("rescan=1" in q),
+            "/api/bt": lambda: bt_state(),
+            "/api/audio": lambda: audio_state(),
+            "/api/display": lambda: display_state(),
+            "/api/system": lambda: system_info(),
+            "/api/timezones": lambda: {"zones": timezones()},
+            "/api/update": lambda: update_state(),
+            "/api/updates": lambda: check_updates(False),
+            "/api/backups": lambda: backups_state(),
+            "/api/backups/job": lambda: backup_job_state(),
+            "/api/custom": lambda: custom_state(),
+            "/api/custom/candidates": lambda: scan_candidates(),
+            "/api/custom/images": lambda: {"images": scan_images()},
+            "/api/custom/job": lambda: extract_job_state(),
+            "/api/pads": lambda: {"pads": PADS.status(), "names": player_names(), "order": ordering_enabled(),
+                                  "assigning": PADS.assigning},
+        }
+        if path in routes:
+            return self.send_json(200, routes[path]())
+        if path == "/api/config":
+            c = read_conf()
+            return self.send_json(200, {"brand": c.get("COUCH_BRAND", "Foxhaven"),
+                                        "tagline": c.get("COUCH_TAGLINE", "Private Theater"), "players": player_names(),
+                                        "idleDim": int(c.get("COUCH_IDLE_DIM", "10") or 0),
+                                        "idleSleep": int(c.get("COUCH_IDLE_SLEEP", "60") or 0)})
+        if path == "/api/status":
+            with lock:
+                st = {"running": bool(running["id"]), "runningTitle": running["title"], "syncing": syncing["on"],
+                      "busy": busy_reason()}
+            return self.send_json(200, {**gpu_status(), **st})
+        if path == "/api/thumb":
+            from urllib.parse import parse_qs
+            img = image_file(parse_qs(q).get("p", [""])[0])
+            return self.send_file(img, "max-age=60") if img else self.send_error(404)
+        if path.startswith("/art/"):
+            p = (ART / Path(path).name).resolve()
+            if p.parent != ART:
+                return self.send_error(403)
+            return self.send_file(p, "max-age=86400")
+        rel = "index.html" if path in ("", "/") else path.lstrip("/")
+        p = (UI_DIR / rel).resolve()
+        if UI_DIR not in p.parents:
+            return self.send_error(403)
+        return self.send_file(p)
+
+    def do_POST(self):
+        if not self.trusted(write=True):
+            return self.send_error(403)
+        path = urlparse(self.path).path
+        b = self.body()
+        if path == "/api/launch":
+            return self.send_json(*launch(str(b.get("id", ""))))
+        if path == "/api/quit":
+            return self.send_json(200, {"ok": quit_game()})
+        if path == "/api/favorite":
+            return self.send_json(200, {"favorite": toggle_favorite(str(b.get("id", "")))})
+        if path == "/api/refresh":
+            ok = run_sync()
+            return self.send_json(200 if ok else 500, {"ok": ok})
+        if path == "/api/wifi/connect":
+            return self.send_json(*wifi_connect(str(b.get("ssid", "")), str(b.get("password", ""))))
+        if path == "/api/wifi/radio":
+            sh(["nmcli", "radio", "wifi", "on" if b.get("on") else "off"])
+            return self.send_json(200, wifi_state(False))
+        if path == "/api/wifi/forget":
+            sh(["nmcli", "connection", "delete", "id", str(b.get("ssid", ""))])
+            return self.send_json(200, wifi_state(False))
+        if path == "/api/bt/radio":
+            sh(["bluetoothctl", "power", "on" if b.get("on") else "off"])
+            return self.send_json(200, bt_state())
+        if path == "/api/bt/scan":
+            sh(["bluetoothctl", "power", "on"])
+            sh(["bluetoothctl", "--timeout", "12", "scan", "on"], 16)
+            return self.send_json(200, bt_state())
+        if path == "/api/bt/pair":
+            return self.send_json(*bt_pair(str(b.get("mac", ""))))
+        if path == "/api/bt/remove":
+            mac = str(b.get("mac", ""))
+            if MAC_RE.match(mac):
+                sh(["bluetoothctl", "remove", mac])
+            return self.send_json(200, bt_state())
+        if path == "/api/audio":
+            return self.send_json(*audio_set(b))
+        if path == "/api/display":
+            return self.send_json(*display_set(b))
+        if path == "/api/session/restart":
+            restart_session()
+            return self.send_json(200, {"ok": True})
+        if path == "/api/frontend":
+            name = b.get("name")
+            if name not in ("foxhaven", "es-de", "steam"):
+                return self.send_json(400, {"error": "unknown front end"})
+            write_user_conf({"COUCH_FRONTEND": {"foxhaven": "", "es-de": "es-de", "steam": "steam -gamepadui"}[name]})
+            restart_session()
+            return self.send_json(200, {"ok": True})
+        if path == "/api/timezone":
+            tz = str(b.get("tz", ""))
+            if tz not in timezones():
+                return self.send_json(400, {"error": "unknown time zone"})
+            rc, out = admin("timezone", tz)
+            return self.send_json(200 if rc == 0 else 500, {"ok": rc == 0, "error": out.strip()[-200:]})
+        if path == "/api/update":
+            return self.send_json(*start_update())
+        if path == "/api/backups":
+            return self.send_json(*backup_action(b))
+        if path == "/api/custom":
+            return self.send_json(*custom_action(b))
+        if path == "/api/apps/discord":
+            return self.send_json(*discord_action(b))
+        if path == "/api/updates/check":
+            return self.send_json(200, check_updates(True))
+        if path == "/api/kernel":
+            choice = b.get("choice")
+            if choice not in ("main", "backup"):
+                return self.send_json(400, {"error": "bad choice"})
+            rc, out = admin("kernel", choice)
+            return self.send_json(200 if rc == 0 else 500, {"ok": rc == 0})
+        if path == "/api/pads/mode":
+            PADS.set_assign_mode(bool(b.get("assign")))
+            return self.send_json(200, {"ok": True})
+        if path == "/api/pads/assign":
+            try:
+                slot = int(b.get("slot"))
+            except (TypeError, ValueError):
+                return self.send_json(400, {"error": "bad slot"})
+            if not 1 <= slot <= SLOTS:
+                return self.send_json(400, {"error": "bad slot"})
+            PADS.assign(str(b.get("key", "")), slot)
+            return self.send_json(200, {"pads": PADS.status()})
+        if path == "/api/pads/identify":
+            return self.send_json(200, {"ok": PADS.identify(str(b.get("key", "")))})
+        if path == "/api/pads/forget":
+            PADS.forget(str(b.get("key", "")))
+            return self.send_json(200, {"pads": PADS.status()})
+        if path == "/api/pads/order":
+            write_user_conf({"COUCH_PAD_ORDER": "1" if b.get("on") else "0"})
+            return self.send_json(200, {"order": ordering_enabled()})
+        if path == "/api/players/name":
+            try:
+                slot = int(b.get("slot"))
+            except (TypeError, ValueError):
+                return self.send_json(400, {"error": "bad slot"})
+            name = re.sub(r"\s+", " ", re.sub(r"[,\x00-\x1f]", " ", str(b.get("name", "")))).strip()[:20]
+            if not 1 <= slot <= SLOTS:
+                return self.send_json(400, {"error": "bad slot"})
+            names = player_names()
+            names[slot - 1] = name or f"Player {slot}"
+            write_user_conf({"COUCH_PLAYERS": ",".join(names)})
+            return self.send_json(200, {"names": player_names()})
+        if path == "/api/idle":
+            upd = {}
+            for key, conf in (("dim", "COUCH_IDLE_DIM"), ("sleep", "COUCH_IDLE_SLEEP")):
+                if key in b:
+                    try:
+                        v = int(b[key])
+                    except (TypeError, ValueError):
+                        return self.send_json(400, {"error": "bad value"})
+                    if not 0 <= v <= 1440:
+                        return self.send_json(400, {"error": "bad value"})
+                    upd[conf] = str(v)
+            write_user_conf(upd)
+            c = read_conf()
+            return self.send_json(200, {"idleDim": int(c.get("COUCH_IDLE_DIM", "10")), "idleSleep": int(c.get("COUCH_IDLE_SLEEP", "60"))})
+        if path == "/api/power":
+            action = b.get("action")
+            if action not in ("suspend", "reboot", "poweroff"):
+                return self.send_json(400, {"error": "bad action"})
+            if jobs["update"] and jobs["update"].poll() is None:
+                # Cutting power mid-update can leave the system unable to start
+                return self.send_json(409, {"error": "An update is installing. Please wait for it to finish."})
+            if jobs["backup"] and jobs["backup"].poll() is None:
+                return self.send_json(409, {"error": "A backup is being made. Please wait for it to finish."})
+            subprocess.Popen(["systemctl", action])
+            return self.send_json(200, {"ok": True})
+        self.send_error(404)
+
+
+PADS = PadManager(DATA / "players.json", on_quit=lambda: quit_game(), is_running=lambda: bool(running["id"]))
+
+
+def main():
+    STATE.mkdir(parents=True, exist_ok=True)
+    PADS.start()
+    threading.Thread(target=net_watch, daemon=True).start()
+    threading.Thread(target=update_watch, daemon=True).start()
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+    print(f"couch-ui {VERSION} on http://127.0.0.1:{PORT}", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

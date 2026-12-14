@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Right-click actions in the file manager. -->
+<actions>
+<action>
+	<icon>input-gaming</icon>
+	<name>Add to Foxhaven as a game</name>
+	<submenu></submenu>
+	<unique-id>couchos-add-game</unique-id>
+	<command>/usr/local/bin/couch-add game %f</command>
+	<description>Show this program in the Foxhaven library (PC Ports)</description>
+	<range>*</range>
+	<patterns>*</patterns>
+	<other-files/>
+	<text-files/>
+</action>
+<action>
+	<icon>application-x-executable</icon>
+	<name>Add to Foxhaven as an app</name>
+	<submenu></submenu>
+	<unique-id>couchos-add-app</unique-id>
+	<command>/usr/local/bin/couch-add app %f</command>
+	<description>Show this program in Foxhaven's Apps menu</description>
+	<range>*</range>
+	<patterns>*</patterns>
+	<other-files/>
+	<text-files/>
+</action>
+</actions>

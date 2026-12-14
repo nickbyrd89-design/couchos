@@ -1,0 +1,4 @@
+#!/bin/sh
+# Re-apply console power settings after waking up (USB devices come back with defaults)
+[ "$1" = post ] && exec /usr/local/bin/couch-tune --quick
+exit 0

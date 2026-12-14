@@ -1,0 +1,14 @@
+[Unit]
+Description=Confirm the console started properly (gates boot fallback and backups)
+After=greetd.service
+Before=boot-complete.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/couch-health
+TimeoutStartSec=330
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=boot-complete.target

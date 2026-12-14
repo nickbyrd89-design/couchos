@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""
+couch-backup: system backups and rollback for CouchOS.
+
+Backups live in a reserved disk image (default 20 GB, resizable) that is mounted only while
+in use. Each backup holds the whole system (programs, drivers, boot files, settings) plus
+CouchOS's own data from the console user's home (player seats and names, library history,
+Settings choices). Games, saves and store downloads are not included. Unchanged files are
+hard-linked to the previous backup, so every backup after the first costs only what changed.
+
+Retention ("never lose the last good one"):
+  always kept   newest backup · the last pre-update backup · pinned backups ·
+                the ANCHOR: newest backup that proved itself (>= 14 days old, with at least 3
+                healthy boots and no restore in those 14 days). Until one has proved itself,
+                the oldest backup is kept instead, so there is always something from before.
+  kept if room  newest backup that is >= 30 days old
+  pruned        everything else, oldest first, only when space or the 10-backup limit needs it
+A backup is only taken while the system is healthy: this boot started Foxhaven, no update is
+waiting for a restart, and the console isn't running on a fallback kernel.
+
+Commands (root unless noted):
+  init <GB> | resize <GB> | create <weekly|pre-update|manual> [--if-healthy]
+  pin <id> | unpin <id> | delete <id> | auto <on|off>
+  list (any user) | health-mark | request-restore <id|newest|proven> | run-restore
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+
+def env(name: str, default: str) -> str:
+    # Overrides exist for testing only; never honoured when run through sudo
+    return default if os.environ.get("SUDO_USER") else os.environ.get(name, default)
+
+
+SRC = Path(env("COUCH_BACKUP_SRC", "/"))
+ESP = Path(env("COUCH_BACKUP_ESP", "/boot"))
+HOME = Path(env("COUCH_BACKUP_HOME", "/var/lib/couchos-backup"))   # never backed up or restored
+IMG = HOME / "backup.img"
+STORE_DIR = env("COUCH_BACKUP_STORE", "")                            # tests: a plain directory
+MNT = Path(env("COUCH_BACKUP_MNT", "/run/couchos-backup"))
+STATE = Path(env("COUCH_STATE_DIR", "/var/lib/couchos"))
+LOG = Path(env("COUCH_BACKUP_LOG", "/var/log/couchos-backup.log"))
+CMDLINE = Path(env("COUCH_CMDLINE", "/proc/cmdline"))
+NO_SIDE_EFFECTS = env("COUCH_BACKUP_TEST", "") == "1"                 # no bootctl/reboot in tests
+VERSION = "0.8"
+
+DAY = 86400
+ANCHOR_DAYS, DEEP_DAYS, PROVEN_BOOTS, MAX_KEEP = 14, 30, 3, 10
+ID_RE = re.compile(r"^\d{8}-\d{6}$")
+GB = 1024 ** 3
+
+# What a backup contains, as rsync filter rules (paths are relative to the system root)
+RULES = [
+    "- /dev/*", "- /proc/*", "- /sys/*", "- /run/*", "- /tmp/*", "- /mnt/*", "- /media/*",
+    "- /lost+found", "- /swapfile",
+    "- /boot/*",                                   # boot files are copied separately (ESP)
+    "- /var/lib/couchos-backup/", "- /var/lib/couchbuild/", "- /var/cache/*", "- /var/tmp/*",
+    "- /var/log/*", "- /var/lib/pacman/sync/", "- /var/lib/systemd/coredump/",
+    # From /home only CouchOS's own settings and data; games and saves are not included
+    "+ /home/", "+ /home/*/", "+ /home/*/.config/", "+ /home/*/.config/couchos/***",
+    "+ /home/*/.local/", "+ /home/*/.local/share/",
+    "- /home/*/.local/share/couchos/art/",          # cover art is re-downloaded by couch-sync
+    "+ /home/*/.local/share/couchos/***",
+    "+ /home/*/ES-DE/", "+ /home/*/ES-DE/settings/***", "+ /home/*/ES-DE/custom_systems/***",
+    "- /home/**",
+]
+ESP_FILES = ("vmlinuz-*", "initramfs-*.img", "*-ucode.img")
+
+
+class Fail(Exception):
+    def __init__(self, msg: str, code: int = 1):
+        super().__init__(msg)
+        self.code = code
+
+
+def now() -> float:
+    return float(env("COUCH_NOW", "") or time.time())
+
+
+def log(msg: str):
+    line = f"{time.strftime('%F %T', time.localtime(now()))} {msg}"
+    print(msg, flush=True)
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def run(args: list[str], ok=(0,)) -> subprocess.CompletedProcess:
+    r = subprocess.run(args, capture_output=True, text=True)
+    if r.returncode not in ok:
+        raise Fail(f"{args[0]} failed ({r.returncode}): {(r.stderr or r.stdout).strip()[-300:]}")
+    return r
+
+
+def load(p: Path, default):
+    try:
+        return json.loads(p.read_text())
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def save(p: Path, data):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1))
+    tmp.replace(p)
+    try:
+        p.chmod(0o644)                     # Foxhaven reads these without root
+    except OSError:
+        pass
+
+
+def is_live() -> bool:
+    return Path("/run/archiso").exists() and not STORE_DIR
+
+
+# ------------------------------------------------------------------ health & history
+def boot_time() -> float:
+    if env("COUCH_BOOT_TIME", ""):
+        return float(env("COUCH_BOOT_TIME", ""))
+    for line in Path("/proc/stat").read_text().splitlines():
+        if line.startswith("btime "):
+            return float(line.split()[1])
+    return 0.0
+
+
+def times(name: str) -> list[float]:
+    try:
+        return [float(l.split()[0]) for l in (HOME / name).read_text().split("\n") if l.strip()]
+    except OSError:
+        return []
+
+
+def healthy_now() -> tuple[bool, str]:
+    bt = boot_time()
+    if not any(t >= bt for t in times("health.log")):
+        return False, "this boot hasn't been confirmed healthy yet (Foxhaven not started)"
+    lu = load(STATE / "last-update.json", {})
+    if lu.get("needsReboot") and lu.get("time", 0) > bt:
+        return False, "an update is waiting for a restart"
+    if (STATE / "kernel-auto").exists() or list((ESP / "loader/entries").glob("couchos-main+0-*.conf")):
+        return False, "running on a fallback kernel"
+    return True, ""
+
+
+def proven(snap: dict) -> bool:
+    start, end = snap["created"], snap["created"] + ANCHOR_DAYS * DAY
+    if now() < end:
+        return False
+    boots = [t for t in times("health.log") if start < t <= end]
+    restores = [t for t in times("restore.log") if start < t <= end]
+    return len(boots) >= PROVEN_BOOTS and not restores
+
+
+# ------------------------------------------------------------------ the store
+@contextmanager
+def store():
+    if STORE_DIR:
+        p = Path(STORE_DIR)
+        (p / "snapshots").mkdir(parents=True, exist_ok=True)
+        yield p
+        return
+    if not IMG.exists():
+        raise Fail("no backup space set up (run: couch-backup init 20)")
+    MNT.mkdir(parents=True, exist_ok=True)
+    mounted_here = False
+    if not os.path.ismount(MNT):
+        run(["mount", "-o", "loop,noatime", str(IMG), str(MNT)])
+        mounted_here = True
+    try:
+        (MNT / "snapshots").mkdir(exist_ok=True)
+        yield MNT
+    finally:
+        if mounted_here:
+            subprocess.run(["umount", str(MNT)], capture_output=True)
+
+
+def space(st: Path) -> dict:
+    s = os.statvfs(st)
+    return {"sizeBytes": s.f_blocks * s.f_frsize, "freeBytes": s.f_bavail * s.f_frsize,
+            "usedBytes": (s.f_blocks - s.f_bfree) * s.f_frsize}
+
+
+def snapshots(st: Path) -> list[dict]:
+    out = []
+    for d in sorted((st / "snapshots").iterdir()):
+        if d.name.startswith(".partial-"):
+            shutil.rmtree(d, ignore_errors=True)           # leftover from an interrupted backup
+            continue
+        meta = load(d / "meta.json", None)
+        if ID_RE.match(d.name) and meta:
+            meta["pinned"] = (d / "pinned").exists()
+            out.append(meta)
+    return sorted(out, key=lambda s: s["created"])
+
+
+def protection(snaps: list[dict]) -> tuple[dict, str | None]:
+    """Hard-protected ids -> reason, plus the soft-protected 30-day backup (if any)."""
+    hard: dict[str, str] = {}
+    if not snaps:
+        return hard, None
+    for s in snaps:
+        if s["pinned"]:
+            hard[s["id"]] = "pinned"
+    pre = [s for s in snaps if s["reason"] == "pre-update"]
+    if pre:
+        hard.setdefault(pre[-1]["id"], "before the last update")
+    good = [s for s in snaps if proven(s)]
+    anchor = good[-1] if good else snaps[0]
+    hard.setdefault(anchor["id"], "proven working 14+ days" if good else "oldest kept until one proves itself")
+    hard[snaps[-1]["id"]] = hard.get(snaps[-1]["id"], "newest")
+    deep = [s for s in snaps if now() - s["created"] >= DEEP_DAYS * DAY and s["id"] not in hard]
+    return hard, (deep[-1]["id"] if deep else None)
+
+
+def delete_snap(st: Path, sid: str):
+    log(f"removing backup {sid}")
+    shutil.rmtree(st / "snapshots" / sid)
+
+
+def prune(st: Path, need: int = 0) -> bool:
+    """Free space for `need` bytes and enforce the backup limit, never touching protected ones."""
+    snaps = snapshots(st)
+    hard, soft = protection(snaps)
+    cands = [s["id"] for s in snaps if s["id"] not in hard and s["id"] != soft]     # oldest first
+    while len(snaps) > MAX_KEEP and cands:
+        sid = cands.pop(0)
+        delete_snap(st, sid)
+        snaps = [s for s in snaps if s["id"] != sid]
+    while space(st)["freeBytes"] < need and cands:
+        delete_snap(st, cands.pop(0))
+    if space(st)["freeBytes"] < need and soft:
+        delete_snap(st, soft)
+    return space(st)["freeBytes"] >= need
+
+
+def write_index(st: Path):
+    snaps = snapshots(st)
+    save(HOME / "index.json", {"snapshots": snaps, **space(st), "updated": now()})
+
+
+def rsync_rules() -> str:
+    f = tempfile.NamedTemporaryFile("w", prefix="couch-backup-", suffix=".rules", delete=False)
+    f.write("\n".join(RULES) + "\n")
+    f.close()
+    return f.name
+
+
+def estimate(prev: dict | None, st: Path, rules: str) -> int:
+    """Bytes the next backup needs (only changed files, thanks to hard links)."""
+    args = ["rsync", "-aHn", "--stats", "--filter", f". {rules}"]
+    if prev:
+        args.append(f"--link-dest={st / 'snapshots' / prev['id'] / 'root'}")
+    args += [f"{SRC}/", str(st / "snapshots" / ".estimate")]
+    r = subprocess.run(args, capture_output=True, text=True)
+    m = re.search(r"Total transferred file size: ([\d,]+)", r.stdout)
+    b = int(m.group(1).replace(",", "")) if m else 4 * GB
+    # margin for directories, metadata and files changing mid-copy: 64 MB + 2% of the store
+    return int(b * 1.05) + 64 * 1024 ** 2 + int(space(st)["sizeBytes"] * 0.02)
+
+
+# ------------------------------------------------------------------ commands
+def cmd_init(gb: int):
+    if STORE_DIR or IMG.exists():
+        return
+    HOME.mkdir(parents=True, exist_ok=True)
+    free_gb = shutil.disk_usage(HOME).free // GB
+    size = min(gb, max(0, free_gb - 10))             # always leave room for the system itself
+    if size < 5:
+        raise Fail(f"not enough free disk for backups ({free_gb} GB free)")
+    if size < gb:
+        log(f"only room for {size} GB of backups (asked for {gb} GB)")
+    run(["fallocate", "-l", f"{size}G", str(IMG)])    # really reserved, not a sparse promise
+    IMG.chmod(0o600)
+    # nodiscard: mkfs would otherwise punch the reserved blocks back out of the file
+    run(["mkfs.ext4", "-q", "-F", "-L", "couchbackup", "-m", "0", "-E", "nodiscard", str(IMG)])
+    save(HOME / "settings.json", {"auto": True})
+    with store() as st:
+        write_index(st)
+    log(f"backup space ready: {size} GB")
+
+
+def cmd_resize(gb: int):
+    if not 5 <= gb <= 500:
+        raise Fail("backup space must be between 5 and 500 GB", 2)
+    if STORE_DIR:
+        return
+    if not IMG.exists():
+        return cmd_init(gb)
+    new, cur = gb * GB, IMG.stat().st_size
+    if new == cur:
+        return
+    if new > cur:
+        if shutil.disk_usage(HOME).free - (new - cur) < 10 * GB:
+            raise Fail("not enough free disk to grow backup space (10 GB must stay free)")
+        run(["fallocate", "-l", f"{gb}G", str(IMG)])
+        run(["e2fsck", "-f", "-y", str(IMG)], ok=(0, 1))
+        run(["resize2fs", str(IMG)])
+    else:
+        with store() as st:
+            used = space(st)["usedBytes"]
+        if used > new * 0.85:
+            raise Fail(f"backups use {used / GB:.1f} GB; remove some before shrinking to {gb} GB")
+        run(["e2fsck", "-f", "-y", str(IMG)], ok=(0, 1))
+        run(["resize2fs", str(IMG), f"{gb}G"])
+        os.truncate(IMG, new)
+    with store() as st:
+        write_index(st)
+    log(f"backup space is now {gb} GB")
+
+
+def cmd_create(reason: str, if_healthy: bool) -> int:
+    if reason not in ("weekly", "pre-update", "manual"):
+        raise Fail("reason must be weekly, pre-update or manual", 2)
+    if is_live():
+        raise Fail("this is the live USB; backups need an installed system", 2)
+    if reason == "weekly" and not load(HOME / "settings.json", {"auto": True}).get("auto", True):
+        log("automatic backups are off")
+        return 0
+    if if_healthy:
+        ok, why = healthy_now()
+        if not ok:
+            log(f"backup skipped: {why}")
+            return 3
+    if (SRC / "var/lib/pacman/db.lck").exists():
+        raise Fail("a package update is running; try again afterwards", 3)
+    rules = rsync_rules()
+    try:
+        with store() as st:
+            snaps = snapshots(st)
+            prev = snaps[-1] if snaps else None
+            need = estimate(prev, st, rules)
+            if not prune(st, need):
+                write_index(st)
+                raise Fail(f"not enough backup space (needs {need / GB:.1f} GB free). "
+                           "Increase it in Settings → Backups, or unpin/delete old backups.", 4)
+            sid = time.strftime("%Y%m%d-%H%M%S", time.localtime(now()))
+            final = st / "snapshots" / sid
+            part = st / "snapshots" / f".partial-{sid}"
+            if final.exists():
+                raise Fail("a backup was just made; try again in a moment", 3)
+            (part / "esp").mkdir(parents=True)
+            log(f"backing up the system ({reason}) as {sid}" + (f", sharing unchanged files with {prev['id']}" if prev else ""))
+            args = ["rsync", "-aHAX", "--numeric-ids", "--filter", f". {rules}"]
+            if prev:
+                args.append(f"--link-dest={st / 'snapshots' / prev['id'] / 'root'}")
+            args += [f"{SRC}/", f"{part / 'root'}/"]
+            r = subprocess.run(args, capture_output=True, text=True)
+            if r.returncode not in (0, 24):            # 24 = files vanished while copying: harmless
+                shutil.rmtree(part, ignore_errors=True)
+                raise Fail(f"copy failed (rsync {r.returncode}): {r.stderr.strip()[-300:]}")
+            for pat in ESP_FILES:
+                for f in ESP.glob(pat):
+                    shutil.copy2(f, part / "esp" / f.name)
+            meta = {"id": sid, "created": now(), "reason": reason, "kernel": os.uname().release,
+                    "version": VERSION}
+            (part / "meta.json").write_text(json.dumps(meta))
+            os.rename(part, final)                       # a backup exists only once it's complete
+            prune(st, 0)
+            write_index(st)
+            log(f"backup {sid} done; {space(st)['freeBytes'] / GB:.1f} GB of backup space free")
+            return 0
+    finally:
+        os.unlink(rules)
+
+
+def cmd_mark(sid: str, pin: bool | None = None, delete: bool = False):
+    if not ID_RE.match(sid):
+        raise Fail("bad backup id", 2)
+    with store() as st:
+        d = st / "snapshots" / sid
+        if not d.exists():
+            raise Fail("no such backup", 2)
+        if delete:
+            hard, _ = protection(snapshots(st))
+            if sid in hard:
+                raise Fail(f"can't delete this backup: it's kept as {hard[sid]}", 2)
+            delete_snap(st, sid)
+        elif pin:
+            (d / "pinned").touch()
+        else:
+            (d / "pinned").unlink(missing_ok=True)
+        write_index(st)
+
+
+def cmd_list() -> dict:
+    """Readable by Foxhaven without root: the cached index plus computed status."""
+    idx = load(HOME / "index.json", {"snapshots": []})
+    snaps = idx.get("snapshots", [])
+    hard, soft = protection(snaps)
+    for s in snaps:
+        s["proven"] = proven(s)
+        s["keep"] = hard.get(s["id"]) or ("kept while there's room (30+ days)" if s["id"] == soft else "")
+    bt = boot_time() if not env("COUCH_BOOT_TIME", "") else float(env("COUCH_BOOT_TIME", ""))
+    health = times("health.log")
+    return {"ready": bool(STORE_DIR) or IMG.exists(), "live": is_live(),
+            "auto": load(HOME / "settings.json", {"auto": True}).get("auto", True),
+            "sizeBytes": idx.get("sizeBytes", 0), "usedBytes": idx.get("usedBytes", 0),
+            "freeBytes": idx.get("freeBytes", 0), "snapshots": list(reversed(snaps)),
+            "healthyThisBoot": any(t >= bt for t in health), "lastHealthy": max(health, default=None),
+            "restores": times("restore.log")[-5:]}
+
+
+def cmd_health_mark():
+    HOME.mkdir(parents=True, exist_ok=True)
+    with (HOME / "health.log").open("a") as f:
+        f.write(f"{int(now())}\n")
+    (HOME / "restore-attempts").unlink(missing_ok=True)     # a healthy boot ends any restore streak
+
+
+def cmd_request_restore(target: str):
+    with store() as st:
+        snaps = snapshots(st)
+    sid = pick(snaps, target)
+    if not sid:
+        raise Fail("no backup to restore", 2)
+    (HOME / "restore-request").write_text(sid + "\n")
+    if not NO_SIDE_EFFECTS:
+        run(["bootctl", "set-oneshot", "couchos-restore.conf"])
+    log(f"restore of {sid} will run at the next restart")
+    return sid
+
+
+def pick(snaps: list[dict], target: str) -> str | None:
+    if not snaps:
+        return None
+    if target == "newest":
+        return snaps[-1]["id"]
+    if target == "proven":
+        good = [s for s in snaps if proven(s)]
+        return (good[-1] if good else snaps[0])["id"]
+    return target if any(s["id"] == target for s in snaps) else None
+
+
+def cmd_run_restore():
+    """Runs from the restore boot entry, with nothing else started: copy a backup back over
+    the system, put its boot files back, reset the boot fallback, restart."""
+    req = (HOME / "restore-request")
+    m = re.search(r"couchos\.restore=(\S+)", CMDLINE.read_text() if CMDLINE.exists() else "")
+    attempts = int((HOME / "restore-attempts").read_text() or 0) if (HOME / "restore-attempts").exists() else 0
+    if req.exists():
+        target, automatic = req.read_text().strip(), False
+    elif m:
+        if attempts >= 2:
+            raise Fail("automatic restore already tried twice without a healthy start; "
+                       "stopping here so nothing loops. Use the maintenance shell or the USB.", 5)
+        target, automatic = ("newest" if attempts == 0 else "proven"), True
+    else:
+        raise Fail("nothing to restore", 2)
+    rules = rsync_rules()
+    try:
+        with store() as st:
+            snaps = snapshots(st)
+            sid = pick(snaps, target)
+            if automatic and attempts == 1:
+                tried = (HOME / "restore-last").read_text().strip() if (HOME / "restore-last").exists() else ""
+                if sid == tried and len(snaps) > 1:          # don't repeat the one that didn't help
+                    sid = snaps[0]["id"] if snaps[0]["id"] != tried else snaps[-2]["id"]
+            if not sid:
+                raise Fail("no backup available to restore", 2)
+            snap = st / "snapshots" / sid
+            log(f"RESTORING backup {sid} ({'automatic' if automatic else 'requested'}); please wait")
+            r = subprocess.run(["rsync", "-aHAX", "--numeric-ids", "--delete-after", "--delay-updates",
+                                "--filter", f". {rules}", f"{snap / 'root'}/", f"{SRC}/"],
+                               capture_output=True, text=True)
+            if r.returncode not in (0, 24):
+                raise Fail(f"restore copy failed (rsync {r.returncode}): {r.stderr.strip()[-300:]}")
+            for f in (snap / "esp").iterdir():
+                shutil.copy2(f, ESP / f.name)
+    finally:
+        os.unlink(rules)
+    req.unlink(missing_ok=True)
+    if automatic:
+        (HOME / "restore-attempts").write_text(str(attempts + 1))
+    (HOME / "restore-last").write_text(sid)
+    with (HOME / "restore.log").open("a") as f:
+        f.write(f"{int(now())} {sid}\n")
+    (STATE / "kernel-auto").unlink(missing_ok=True)
+    if not NO_SIDE_EFFECTS:
+        subprocess.run(["/usr/local/bin/couch-bootcheck", "reset"])
+        subprocess.run(["bootctl", "set-default", ""], capture_output=True)
+    log(f"restore of {sid} complete; restarting")
+    if not NO_SIDE_EFFECTS:
+        subprocess.run(["systemctl", "reboot"])
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        print(__doc__)
+        return 2
+    cmd, args = argv[0], argv[1:]
+    try:
+        if cmd == "list":
+            print(json.dumps(cmd_list()))
+            return 0
+        if os.geteuid() != 0 and not STORE_DIR:
+            raise Fail("must run as root", 2)
+        if cmd == "init":
+            cmd_init(int(args[0]) if args else 20)
+        elif cmd == "resize":
+            cmd_resize(int(args[0]))
+        elif cmd == "create":
+            return cmd_create(args[0] if args else "manual", "--if-healthy" in args)
+        elif cmd in ("pin", "unpin", "delete"):
+            cmd_mark(args[0], pin=(cmd == "pin"), delete=(cmd == "delete"))
+        elif cmd == "auto":
+            save(HOME / "settings.json", {**load(HOME / "settings.json", {}), "auto": args[0] == "on"})
+        elif cmd == "health-mark":
+            cmd_health_mark()
+        elif cmd == "request-restore":
+            cmd_request_restore(args[0])
+        elif cmd == "run-restore":
+            cmd_run_restore()
+        else:
+            raise Fail(f"unknown command {cmd}", 2)
+        return 0
+    except Fail as e:
+        log(f"ERROR: {e}")
+        return e.code
+    except (IndexError, ValueError):
+        log("ERROR: missing or bad argument")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

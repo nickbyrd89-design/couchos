@@ -1,0 +1,12 @@
+[Unit]
+Description=Create the CouchOS console user if missing
+Before=greetd.service
+After=systemd-sysusers.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash -c 'source /etc/couchos/couchos.conf; id "$COUCH_USER" >/dev/null 2>&1 || useradd -m -G wheel,video,input,audio,render -s /bin/bash "$COUCH_USER"'
+
+[Install]
+WantedBy=multi-user.target

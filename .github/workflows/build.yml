@@ -1,0 +1,86 @@
+# Builds CouchOS on GitHub's servers. Start it from the Actions tab (Build CouchOS → Run
+# workflow) or by pushing to main. Downloads appear at the bottom of the finished run's page.
+name: Build CouchOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      what:
+        description: "What to build"
+        type: choice
+        options: [both, iso, image]
+        default: both
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  iso:
+    if: github.event_name == 'push' || inputs.what != 'image'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Make room (the build needs about 25 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          sudo docker image prune -af >/dev/null
+          df -h /
+      - uses: actions/checkout@v4
+      - name: Build the ISO
+        run: ENGINE=docker ./build.sh iso
+      - name: Checksum
+        run: cd out && sha256sum *.iso | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: couchos-iso
+          path: |
+            out/*.iso
+            out/SHA256SUMS.txt
+          compression-level: 0
+          retention-days: 30
+
+  image:
+    # The SSD image needs a root password: add a repository secret named ROOT_PASSWORD
+    # (Settings → Secrets and variables → Actions). Without it this job is skipped.
+    if: github.event_name == 'push' || inputs.what != 'iso'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      ROOT_PASSWORD: ${{ secrets.ROOT_PASSWORD }}
+    steps:
+      - name: Check for the root password secret
+        id: pw
+        run: |
+          if [ -z "$ROOT_PASSWORD" ]; then
+            echo "::warning::No ROOT_PASSWORD secret, so the SSD image wasn't built. Add it under Settings → Secrets and variables → Actions."
+            echo "ok=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=1" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Make room (the image build needs about 35 GB)
+        if: steps.pw.outputs.ok == '1'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          sudo docker image prune -af >/dev/null
+          sudo swapoff -a && sudo rm -f /mnt/swapfile || true
+          df -h / /mnt
+      - uses: actions/checkout@v4
+        if: steps.pw.outputs.ok == '1'
+      - name: Build the SSD image
+        if: steps.pw.outputs.ok == '1'
+        run: ENGINE=docker ./build.sh image
+      - uses: actions/upload-artifact@v4
+        if: steps.pw.outputs.ok == '1'
+        with:
+          name: couchos-ssd-image
+          path: |
+            out/*.img.xz
+            out/*.sha256
+          compression-level: 0
+          retention-days: 30

@@ -1,0 +1,14 @@
+#!/bin/sh
+# couch-health: a boot only counts as good once Foxhaven's service answers. Ordered before
+# boot-complete.target, so systemd-boot's try counter (automatic fallback) and the backup
+# schedule ("only back up a working system") both rely on it.
+for _ in $(seq 150); do                     # up to 5 minutes (first boots can rebuild drivers)
+  if curl -fs --max-time 2 -o /dev/null http://127.0.0.1:7777/api/config; then
+    /usr/local/bin/couch-backup health-mark
+    echo "couch-health: Foxhaven is up; this boot is healthy"
+    exit 0
+  fi
+  sleep 2
+done
+echo "couch-health: Foxhaven did not start within 5 minutes; this boot is NOT counted as good"
+exit 1

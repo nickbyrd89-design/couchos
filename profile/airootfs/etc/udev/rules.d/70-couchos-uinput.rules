@@ -1,0 +1,4 @@
+# Let the console user create virtual controllers (Foxhaven player order) and read pads
+KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"
+# Controllers/receivers plugged in later never autosuspend either (see couch-tune)
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", TEST=="power/control", ATTR{power/control}="on"

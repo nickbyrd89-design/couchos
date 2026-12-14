@@ -1,0 +1,72 @@
+<?xml version="1.0"?>
+<!--
+  CouchOS store systems. couch-sync fills these folders with tiny ".couch"
+  stub files (one per installed game); couch-launch reads a stub and starts
+  the game through the right store. Retro systems (snes, gba, psx, ...) use
+  ES-DE's built-in definitions: just drop ROMs into ~/ROMs/<system>/.
+-->
+<systemList>
+  <system>
+    <name>steam</name>
+    <fullname>Steam</fullname>
+    <path>%ROMPATH%/steam</path>
+    <extension>.couch</extension>
+    <command label="CouchOS">/usr/local/bin/couch-launch %ROM%</command>
+    <platform>pc</platform>
+    <theme>steam</theme>
+  </system>
+  <system>
+    <name>epic</name>
+    <fullname>Epic Games</fullname>
+    <path>%ROMPATH%/epic</path>
+    <extension>.couch</extension>
+    <command label="CouchOS">/usr/local/bin/couch-launch %ROM%</command>
+    <platform>pc</platform>
+    <theme>epic</theme>
+  </system>
+  <system>
+    <name>gog</name>
+    <fullname>GOG</fullname>
+    <path>%ROMPATH%/gog</path>
+    <extension>.couch</extension>
+    <command label="CouchOS">/usr/local/bin/couch-launch %ROM%</command>
+    <platform>pc</platform>
+    <theme>gog</theme>
+  </system>
+  <system>
+    <name>amazon</name>
+    <fullname>Amazon Games</fullname>
+    <path>%ROMPATH%/amazon</path>
+    <extension>.couch</extension>
+    <command label="CouchOS">/usr/local/bin/couch-launch %ROM%</command>
+    <platform>pc</platform>
+    <theme>amazon</theme>
+  </system>
+  <system>
+    <name>lutris</name>
+    <fullname>Lutris</fullname>
+    <path>%ROMPATH%/lutris</path>
+    <extension>.couch</extension>
+    <command label="CouchOS">/usr/local/bin/couch-launch %ROM%</command>
+    <platform>pc</platform>
+    <theme>lutris</theme>
+  </system>
+  <system>
+    <name>ports</name>
+    <fullname>PC Ports</fullname>
+    <path>%ROMPATH%/ports</path>
+    <extension>.couch</extension>
+    <command label="CouchOS">/usr/local/bin/couch-launch %ROM%</command>
+    <platform>ports</platform>
+    <theme>ports</theme>
+  </system>
+  <system>
+    <name>apps</name>
+    <fullname>Apps</fullname>
+    <path>%ROMPATH%/apps</path>
+    <extension>.couch</extension>
+    <command label="CouchOS">/usr/local/bin/couch-launch %ROM%</command>
+    <platform>pc</platform>
+    <theme>desktop</theme>
+  </system>
+</systemList>

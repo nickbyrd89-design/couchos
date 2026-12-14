@@ -1,0 +1,13 @@
+[Unit]
+Description=Restore a CouchOS system backup, then restart
+DefaultDependencies=no
+Requires=local-fs.target
+After=local-fs.target systemd-remount-fs.service
+OnFailure=emergency.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/couch-backup run-restore
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=infinity

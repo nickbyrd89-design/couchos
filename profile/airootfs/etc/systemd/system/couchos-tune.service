@@ -1,0 +1,10 @@
+[Unit]
+Description=Console-safe power tuning (PowerTOP with exceptions)
+After=multi-user.target power-profiles-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/couch-tune
+
+[Install]
+WantedBy=multi-user.target

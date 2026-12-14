@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Entry point started by greetd. Runs gamescope in a loop so Settings can apply display
+# changes by ending gamescope; it comes straight back with the new options.
+#
+# Safety net: if gamescope can't start on this GPU (very old cards, nouveau "basic" mode,
+# virtual machines), fall back to cage, a simpler kiosk compositor, so the console still
+# shows Foxhaven instead of a black screen.
+
+LOGDIR="$HOME/.local/state/couchos"
+mkdir -p "$LOGDIR"
+
+export XDG_SESSION_TYPE=wayland
+export SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0
+export STEAM_MULTIPLE_XWAYLANDS=1
+
+quick_fails=0
+while true; do
+  # Start from a clean slate each time, so a setting removed in Settings really goes away
+  unset GAMESCOPE_ARGS COUCH_RES COUCH_REFRESH COUCH_HDR COUCH_VRR COUCH_COMPOSITOR
+  source /etc/couchos/couchos.conf
+  # shellcheck disable=SC1091
+  [[ -f "$HOME/.config/couchos/couchos.conf" ]] && source "$HOME/.config/couchos/couchos.conf"
+
+  if [[ "${COUCH_COMPOSITOR:-gamescope}" == cage ]] || (( quick_fails >= 3 )); then
+    echo "$(date '+%F %T') starting cage (fallback compositor)" >>"$LOGDIR/gamescope.log"
+    COUCH_FALLBACK=1 cage -d -- /usr/local/bin/couch-shell >>"$LOGDIR/cage.log" 2>&1
+    sleep 1
+    continue
+  fi
+
+  # shellcheck disable=SC2206  # GAMESCOPE_ARGS is intentionally word-split
+  args=($GAMESCOPE_ARGS)
+  if [[ "${COUCH_RES:-auto}" =~ ^([0-9]+)x([0-9]+)$ ]]; then
+    args+=(-W "${BASH_REMATCH[1]}" -H "${BASH_REMATCH[2]}" -w "${BASH_REMATCH[1]}" -h "${BASH_REMATCH[2]}")
+  fi
+  [[ "${COUCH_REFRESH:-auto}" =~ ^[0-9]+$ ]] && args+=(-r "$COUCH_REFRESH")
+  [[ "${COUCH_HDR:-0}" == 1 ]] && args+=(--hdr-enabled)
+  [[ "${COUCH_VRR:-0}" == 1 ]] && args+=(--adaptive-sync)
+
+  echo "$(date '+%F %T') gamescope ${args[*]}" >>"$LOGDIR/gamescope.log"
+  start=$SECONDS
+  gamescope "${args[@]}" -- /usr/local/bin/couch-shell >>"$LOGDIR/gamescope.log" 2>&1
+  if (( SECONDS - start < 8 )); then
+    (( quick_fails++ ))
+    echo "$(date '+%F %T') gamescope exited after $((SECONDS - start))s (failure $quick_fails of 3)" >>"$LOGDIR/gamescope.log"
+  else
+    quick_fails=0
+  fi
+  sleep 1
+done

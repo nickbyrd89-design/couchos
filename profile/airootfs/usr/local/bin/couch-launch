@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Launch a game from a .couch stub (KEY=VALUE lines written by couch-sync).
+set -uo pipefail
+
+STUB="${1:?usage: couch-launch <file.couch>}"
+LOG="$HOME/.local/state/couchos/launch.log"
+mkdir -p "$(dirname "$LOG")"
+
+declare -A S=()
+while IFS='=' read -r k v; do
+  [[ -z "$k" || "$k" == \#* ]] && continue
+  S["$k"]="$v"
+done < "$STUB"
+
+echo "$(date '+%F %T') launch ${S[TYPE]:-?} ${S[ID]:-} (${STUB##*/})" >>"$LOG"
+
+heroic_cmd() {
+  if command -v heroic >/dev/null; then
+    echo heroic
+  elif command -v flatpak >/dev/null && flatpak info com.heroicgameslauncher.hgl >/dev/null 2>&1; then
+    echo "flatpak run com.heroicgameslauncher.hgl"
+  fi
+}
+
+# Steam hands the launch to the already-running client and returns at once.
+# Wait for the game to actually finish so ES-DE doesn't pop back over it.
+wait_for_steam_game() {
+  local appid="$1" waited=0
+  # Give the game up to 90s to appear (shader caches, updates)
+  while (( waited < 90 )); do
+    pgrep -f "AppId=${appid}( |$)" >/dev/null && break
+    sleep 2; (( waited += 2 ))
+  done
+  while pgrep -f "AppId=${appid}( |$)" >/dev/null; do sleep 2; done
+}
+
+# Desktop programs (Firefox, the file manager, downloaded tools) talk X11 through
+# gamescope's XWayland; gamescope's own Wayland socket isn't a desktop.
+desktop_env() {
+  export GDK_BACKEND=x11 MOZ_ENABLE_WAYLAND=0 QT_QPA_PLATFORM=xcb SDL_VIDEODRIVER=x11
+  export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-CouchOS}"
+}
+
+# One shared Windows "C: drive" for everything run through Proton, so an installer and the
+# program it installs see the same files.
+WINPREFIX="$HOME/Games/Windows"
+
+run_custom() {
+  local file="${S[FILE]:-}" dir
+  [[ -n "$file" && -e "$file" ]] || { echo "Program not found: $file" >>"$LOG"; return 1; }
+  dir="$(dirname "$file")"
+  cd "$dir" || return 1
+  desktop_env
+  case "${S[RUN]:-}" in
+    appimage|native)
+      [[ -x "$file" ]] || chmod u+x "$file"
+      "$file" >>"$LOG" 2>&1 ;;
+    script)
+      bash "$file" >>"$LOG" 2>&1 ;;
+    windows)
+      command -v umu-run >/dev/null || { echo "umu-launcher is not installed" >>"$LOG"; return 1; }
+      mkdir -p "$WINPREFIX"
+      WINEPREFIX="$WINPREFIX" GAMEID="${S[GAMEID]:-umu-default}" STORE=none \
+        umu-run "$file" >>"$LOG" 2>&1 ;;
+    desktop)
+      # gio launches the program from its .desktop entry and returns; wait for it to finish
+      local exe
+      exe="$(sed -n 's/^Exec=//p' "$file" | head -1 | sed 's/ *%[fFuUdDnNickvm]//g')"
+      # what to watch for: the Flatpak app id, or the program's own name
+      local watch
+      if [[ "$exe" == *"flatpak run"* ]]; then watch="$(awk '{print $NF}' <<<"$exe")"
+      else watch="$(basename "${exe%% *}")"; fi
+      gio launch "$file" >>"$LOG" 2>&1
+      sleep 5
+      [[ -n "$watch" ]] && while pgrep -u "$(id -u)" -f -- "$watch" >/dev/null; do sleep 2; done ;;
+    *)
+      echo "Unknown program type ${S[RUN]:-}" >>"$LOG"; return 1 ;;
+  esac
+}
+
+case "${S[TYPE]:-}" in
+  steam)
+    steam "steam://rungameid/${S[ID]}" >>"$LOG" 2>&1 &
+    wait_for_steam_game "${S[ID]}"
+    ;;
+  heroic)
+    H="$(heroic_cmd)"
+    [[ -z "$H" ]] && { echo "Heroic not installed" >>"$LOG"; exit 1; }
+    # shellcheck disable=SC2086
+    $H --no-gui --no-sandbox "heroic://launch?appName=${S[ID]}&runner=${S[RUNNER]}" >>"$LOG" 2>&1
+    ;;
+  lutris)
+    lutris "lutris:rungameid/${S[ID]}" >>"$LOG" 2>&1
+    ;;
+  retro)
+    extra=()
+    # player order chosen in Foxhaven (written by couch-ui just before launch)
+    [[ -n "${COUCH_RA_PLAYERS:-}" && -s "$COUCH_RA_PLAYERS" ]] && extra=(--appendconfig "$COUCH_RA_PLAYERS")
+    retroarch -f "${extra[@]}" -L "${S[CORE]}" "${S[ROM]}" >>"$LOG" 2>&1
+    ;;
+  cmd)
+    [[ "${S[DESKTOP]:-0}" == 1 ]] && desktop_env
+    bash -c "${S[CMD]}" >>"$LOG" 2>&1
+    ;;
+  custom)
+    run_custom
+    ;;
+  *)
+    echo "Unknown stub type in $STUB" >>"$LOG"
+    exit 1
+    ;;
+esac

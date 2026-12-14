@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Foxhaven</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-screen="home">
+<div id="stage">
+  <canvas id="embers"></canvas>
+  <!-- Home: fire-aura kitsune; Library/Detail: dark filigree fox; other screens: fox-fire flames -->
+  <div class="fox left home-only" id="foxL"></div>
+  <div class="fox right home-only" id="foxR"></div>
+  <img class="orn lib left" src="assets/fox-lib-left.webp" alt="">
+  <img class="orn lib right" src="assets/fox-lib-left.webp" alt="">
+  <img class="orn flame left" src="assets/flames-left.webp" alt="">
+  <img class="orn flame right" src="assets/flames-right.webp" alt="">
+  <div class="vignette"></div>
+
+  <!-- shared top bar -->
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" id="brandMark" viewBox="0 0 64 64"></svg>
+      <div>
+        <div class="brand-name" id="brandName">FOXHAVEN</div>
+        <div class="brand-sub" id="brandSub">PRIVATE THEATER</div>
+      </div>
+    </div>
+    <nav class="tabs" id="tabs"></nav>
+    <div class="meta">
+      <div class="players" id="players"></div>
+      <div><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span id="clock">--:--</span></div>
+    </div>
+  </header>
+
+  <!-- HOME -->
+  <section class="screen" id="s-home">
+    <div class="home-nav" id="homeNav"></div>
+    <div class="dock">
+      <section>
+        <div class="eyebrow red">NOW PLAYING</div>
+        <div class="np focusable" id="nowPlaying" data-focus></div>
+      </section>
+      <section>
+        <div class="eyebrow">QUICK RESUME</div>
+        <div class="qr" id="quickResume"></div>
+      </section>
+      <section>
+        <div class="eyebrow">SYSTEM STATUS</div>
+        <div class="stats" id="stats"></div>
+        <div class="power-btn focusable" data-focus data-action="power">
+          <svg viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/></svg>POWER MENU
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <!-- LIBRARY -->
+  <section class="screen" id="s-library">
+    <div class="lib-head">
+      <h1 id="libTitle">LIBRARY</h1>
+      <div class="count" id="libCount"></div>
+      <div class="chips" id="chips"></div>
+    </div>
+    <div class="grid-wrap"><div class="grid" id="grid"></div></div>
+    <div class="lib-empty" id="libEmpty" hidden>No games here yet. Install some, then choose Settings → Refresh Library.</div>
+    <div class="footer-hints">
+      <span><span class="btn-glyph">A</span>Select</span>
+      <span><span class="btn-glyph">B</span>Back</span>
+      <span><span class="btn-glyph">X</span><span id="sortHint">Sort: Recent</span></span>
+      <span><span class="btn-glyph">Y</span>Favorite</span>
+      <span><span class="btn-glyph pill">LB RB</span>Sections</span>
+    </div>
+  </section>
+
+  <!-- DETAIL -->
+  <section class="screen" id="s-detail">
+    <div class="detail" id="detail"></div>
+  </section>
+
+  <!-- GAMES (by platform) -->
+  <section class="screen" id="s-games">
+    <h1 class="section-title">GAMES</h1>
+    <div class="panel-grid" id="platforms"></div>
+  </section>
+
+  <!-- APPS -->
+  <section class="screen" id="s-media">
+    <h1 class="section-title">APPS &amp; TOOLS</h1>
+    <div class="panel-grid" id="apps"></div>
+  </section>
+
+  <!-- SETTINGS -->
+  <section class="screen" id="s-settings">
+    <h1 class="section-title">SETTINGS</h1>
+    <div class="settings-wrap">
+      <nav class="cats" id="setCats"></nav>
+      <div class="pane" id="setPane"></div>
+    </div>
+  </section>
+
+  <!-- overlays -->
+  <div class="overlay" id="powerMenu">
+    <div class="modal">
+      <h2>POWER</h2>
+      <div class="opt" data-focus data-action="sys" data-arg="suspend">Sleep</div>
+      <div class="opt" data-focus data-action="sys" data-arg="reboot">Restart</div>
+      <div class="opt" data-focus data-action="sys" data-arg="poweroff">Shut Down</div>
+      <div class="opt" data-focus data-action="close">Cancel</div>
+    </div>
+  </div>
+
+  <!-- generic list chooser -->
+  <div class="overlay" id="chooser">
+    <div class="modal list">
+      <h2 id="chooserTitle"></h2>
+      <p class="modal-note" id="chooserNote"></p>
+      <div class="opts" id="chooserOpts"></div>
+    </div>
+  </div>
+
+  <!-- on-screen keyboard -->
+  <div class="overlay" id="osk">
+    <div class="keyboard">
+      <h2 id="oskTitle"></h2>
+      <div class="osk-field"><span id="oskText"></span><span class="caret"></span></div>
+      <div id="oskKeys"></div>
+      <div class="footer-hints osk-hints">
+        <span><span class="btn-glyph">A</span>Type</span>
+        <span><span class="btn-glyph">X</span>Delete</span>
+        <span><span class="btn-glyph">Y</span>Space</span>
+        <span><span class="btn-glyph pill">START</span>Done</span>
+        <span><span class="btn-glyph">B</span>Cancel</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- who's playing: each controller picks its player number -->
+  <div class="overlay" id="playersScreen">
+    <div class="players-box">
+      <h2>WHO'S PLAYING</h2>
+      <p class="modal-note" id="playersNote">Press any button to light up your controller, then use ◀ ▶ on it to choose your player number.</p>
+      <div class="slots" id="slots"></div>
+      <div class="footer-hints players-hints">
+        <span><span class="btn-glyph pill">◀ ▶</span>On your controller: change player</span>
+        <span><span class="btn-glyph">B</span>Done</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- long-running job (system update) -->
+  <div class="overlay" id="progress">
+    <div class="modal wide">
+      <h2 id="progTitle"></h2>
+      <p class="modal-note" id="progPhase"></p>
+      <pre class="log" id="progLog"></pre>
+      <div class="opt" data-focus data-action="fn" id="progRestart" hidden>Restart now</div>
+      <div class="opt" data-focus data-action="close" id="progClose">Close</div>
+    </div>
+  </div>
+
+  <div class="overlay" id="launchOverlay">
+    <div class="launching">
+      <svg class="sigil" viewBox="0 0 100 100">
+        <circle cx="50" cy="50" r="46" stroke-width=".6"/>
+        <circle cx="50" cy="50" r="38" stroke-width=".4" stroke-dasharray="2 4"/>
+        <path d="M50 8 L58 42 L92 50 L58 58 L50 92 L42 58 L8 50 L42 42 Z" stroke-width=".8"/>
+      </svg>
+      <h2 id="launchTitle"></h2>
+      <p>The fox-fire is lit. Your game is on its way…</p>
+      <p class="quit-hint"><span class="btn-glyph pill">SELECT</span> + <span class="btn-glyph pill">START</span> hold to return here</p>
+    </div>
+  </div>
+
+  <!-- idle: dims the screen (saves power, protects OLED TVs); any button wakes it -->
+  <div id="idleVeil">
+    <div class="idle-clock" id="idleClock"></div>
+    <div class="idle-msg" id="idleMsg">Press any button</div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+</div>
+
+<script src="art.js"></script>
+<script src="demo.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# couch-add <game|app> <file>: the file manager's right-click "Add to Foxhaven" action.
+# Hands the file to couch-ui (which checks it and works out how to run it) and shows the answer.
+set -uo pipefail
+
+kind="${1:-}"; file="${2:-}"
+say() {  # title, text
+  if command -v zenity >/dev/null; then zenity --info --title="$1" --text="$2" --width=420 2>/dev/null
+  else echo "$1: $2"; fi
+}
+[[ "$kind" == game || "$kind" == app ]] && [[ -n "$file" ]] || { say "Foxhaven" "Usage: couch-add game|app FILE"; exit 2; }
+
+body=$(python3 -c 'import json, sys; print(json.dumps({"action": "add", "path": sys.argv[1], "kind": sys.argv[2]}))' "$file" "$kind")
+resp=$(curl -s --max-time 120 -H 'X-Couch: 1' -H 'Content-Type: application/json' \
+       --data-binary "$body" http://127.0.0.1:7777/api/custom) || { say "Foxhaven" "Foxhaven isn't running."; exit 1; }
+msg=$(printf '%s' "$resp" | python3 -c '
+import json, sys
+try:
+    r = json.load(sys.stdin)
+except Exception:
+    print("Something went wrong."); sys.exit(1)
+if r.get("error"):
+    print(r["error"]); sys.exit(1)
+e = r.get("entry", {})
+where = "the Library (PC Ports)" if e.get("kind") == "game" else "the Apps menu"
+how = {"windows": " It will run through Proton.", "appimage": "", "native": "", "script": "", "desktop": ""}.get(e.get("run"), "")
+print("Added \"%s\" to %s.%s" % (e.get("title", "it"), where, how))')
+rc=$?
+say "Foxhaven" "$msg"
+exit $rc

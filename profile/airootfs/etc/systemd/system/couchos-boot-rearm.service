@@ -1,0 +1,11 @@
+[Unit]
+Description=Re-arm automatic boot fallback after a successful boot
+After=systemd-bless-boot.service boot-complete.target
+ConditionPathExistsGlob=/boot/loader/entries/couchos-*.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/couch-bootcheck rearm
+
+[Install]
+WantedBy=multi-user.target

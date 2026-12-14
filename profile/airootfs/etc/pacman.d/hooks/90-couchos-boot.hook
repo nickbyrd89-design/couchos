@@ -1,0 +1,17 @@
+[Trigger]
+Type = Package
+Operation = Install
+Operation = Upgrade
+Target = linux
+Target = linux-lts
+Target = linux-firmware*
+Target = mesa
+Target = nvidia-open-dkms
+Target = nvidia-580xx-dkms
+Target = nvidia-utils
+Target = nvidia-580xx-utils
+
+[Action]
+Description = CouchOS: giving the updated system fresh boot tries before falling back
+When = PostTransaction
+Exec = /usr/local/bin/couch-bootcheck reset

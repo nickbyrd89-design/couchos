@@ -1,0 +1,5 @@
+[Unit]
+Description=CouchOS: restore a system backup
+Requires=basic.target couchos-restore.service
+After=basic.target couchos-restore.service
+AllowIsolate=yes

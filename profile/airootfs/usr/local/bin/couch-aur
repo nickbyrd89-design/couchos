@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# couch-aur update: keep the console's AUR apps (Heroic, ES-DE, Moonlight, BC-250 governor,
+# NVIDIA 580 legacy driver) current and working after Arch updates. Run as root by
+# couch-admin update, after the main system update.
+#
+# A package is rebuilt when
+#   - the AUR has a newer version, or
+#   - its program no longer starts because a library it was built against was updated
+#     ("not found" in ldd), the usual way AUR apps break on Arch.
+# Builds run as the unprivileged "couchbuild" account, never as root; only the finished
+# package is installed by root (the same trust as building the USB in the first place).
+# A failed build changes nothing: the old version stays installed and is retried next time.
+set -uo pipefail
+export PATH="${COUCH_TEST_PATH:-/usr/bin:/bin}"
+export LC_ALL=C
+
+LIST="${COUCH_AUR_LIST:-/etc/couchos/aur.txt}"
+REPO="${COUCH_REPO:-/opt/couchos/repo}"
+BUILD_USER="${COUCH_BUILD_USER:-couchbuild}"
+BUILD_HOME="${COUCH_BUILD_HOME:-/var/lib/couchbuild}"
+AUR_RPC="${COUCH_AUR_RPC:-https://aur.archlinux.org/rpc/v5/info}"
+AUR_GIT="${COUCH_AUR_GIT:-https://aur.archlinux.org}"
+
+say() { echo "  $*"; }
+as_builder() { runuser -u "$BUILD_USER" -- "$@"; }
+
+# "<version> <package base>" from the AUR, or nothing
+aur_info() {
+  curl -fsS --max-time 20 "$AUR_RPC?arg%5B%5D=$1" | python3 -c '
+import json, sys
+r = json.load(sys.stdin).get("results") or []
+print(r[0]["Version"], r[0]["PackageBase"]) if r else None'
+}
+
+# Does any program of this package fail to find its libraries?
+broken() {
+  local f t
+  while read -r f; do
+    [[ "$f" == /usr/bin/* && ( -f "$f" || -L "$f" ) ]] || continue
+    t=$(readlink -f "$f")
+    [[ -x "$t" && "$(head -c4 "$t" 2>/dev/null | od -An -c | tr -d ' ')" == '177ELF' ]] || continue
+    if ldd "$t" 2>/dev/null | grep -q 'not found'; then say "$1: $t is missing libraries"; return 0; fi
+  done < <(pacman -Qlq "$1" 2>/dev/null)
+  return 1
+}
+
+build() {  # package base -> built package files in $BUILD_HOME/aur/<base>
+  local base=$1 dir="$BUILD_HOME/aur/$1" deps
+  rm -rf "$dir"
+  as_builder git clone -q --depth 1 "$AUR_GIT/$base.git" "$dir" || { say "$base: download failed"; return 1; }
+  # Install build dependencies as root from the official repos (or couchos-local), so the
+  # build account never needs admin rights
+  mapfile -t deps < <(grep -E '^\s*(make|check)?depends(_x86_64)? = ' "$dir/.SRCINFO" \
+                        | sed -E 's/.*= //; s/[<>=].*//' | sort -u)
+  if (( ${#deps[@]} )); then
+    pacman -S --needed --noconfirm --asdeps --noprogressbar "${deps[@]}" >/dev/null \
+      || { say "$base: could not install build dependencies: ${deps[*]}"; return 1; }
+  fi
+  ( cd "$dir" && as_builder makepkg -f --noconfirm --nocolor >/dev/null 2>"$dir/build.log" ) \
+    || { say "$base: build failed (log: $dir/build.log)"; tail -n 5 "$dir/build.log" | sed 's/^/    /'; return 1; }
+}
+
+[[ "${1:-}" == update ]] || { echo "usage: couch-aur update" >&2; exit 2; }
+[[ -f "$LIST" ]] || { say "no AUR list at $LIST"; exit 0; }
+id "$BUILD_USER" >/dev/null 2>&1 || useradd -r -m -d "$BUILD_HOME" -s /usr/bin/nologin "$BUILD_USER"
+mkdir -p "$BUILD_HOME/aur"; chown "$BUILD_USER:" "$BUILD_HOME" "$BUILD_HOME/aur"
+
+failed=0; declare -A done_base=()
+while read -r pkg _; do
+  [[ -z "$pkg" || "$pkg" == \#* ]] && continue
+  have=$(pacman -Q "$pkg" 2>/dev/null | awk '{print $2}')
+  [[ -n "$have" ]] || continue                              # not installed on this machine
+  ver=""; base=""
+  read -r ver base < <(aur_info "$pkg" || true)
+  if [[ -z "${ver:-}" ]]; then say "$pkg: not found on the AUR (skipped)"; continue; fi
+  why=""
+  (( $(vercmp "$ver" "$have") > 0 )) && why="new version $ver (have $have)"
+  [[ -z "$why" ]] && broken "$pkg" && why="rebuild against updated libraries"
+  if [[ -z "$why" ]]; then say "$pkg $have: up to date"; continue; fi
+  [[ -n "${done_base[$base]:-}" ]] && continue
+  done_base[$base]=1
+  say "$pkg: $why → building"
+  if ! build "$base"; then failed=1; continue; fi
+
+  files=(); for f in "$BUILD_HOME/aur/$base"/*.pkg.tar.zst; do
+    n=$(pacman -Qqp "$f" 2>/dev/null)
+    pacman -Q "$n" >/dev/null 2>&1 && files+=("$f")          # only what this machine uses
+  done
+  if (( ${#files[@]} )) && pacman -U --noconfirm --noprogressbar "${files[@]}" >/dev/null; then
+    say "$pkg: installed $(pacman -Q "$pkg" | awk '{print $2}')"
+    # keep the local repository in step, so a reinstall gets the same versions
+    copied=()
+    for f in "$BUILD_HOME/aur/$base"/*.pkg.tar.zst; do
+      cp "$f" "$REPO/" && copied+=("$REPO/$(basename "$f")")
+    done
+    (( ${#copied[@]} )) && repo-add -q -R "$REPO/couchos-local.db.tar.gz" "${copied[@]}" >/dev/null 2>&1
+  else
+    say "$pkg: install failed"; failed=1
+  fi
+done < "$LIST"
+exit "$failed"

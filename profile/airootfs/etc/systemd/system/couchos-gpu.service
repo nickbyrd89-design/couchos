@@ -1,0 +1,12 @@
+[Unit]
+Description=Detect graphics hardware and prepare it for the console
+After=systemd-udevd.service systemd-modules-load.service
+Before=greetd.service display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/couch-gpu boot
+
+[Install]
+WantedBy=multi-user.target

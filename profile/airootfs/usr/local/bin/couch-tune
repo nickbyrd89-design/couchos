@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# couch-tune: power tuning that is safe for a game console. Runs as root at boot
+# (couchos-tune.service) and again after waking from sleep.
+#
+#   1. PowerTOP's auto-tune for the whole machine (CPU, SATA links, PCI runtime PM, ...)
+#   2. ...then undo the parts that hurt a console:
+#        - USB autosuspend      -> controllers lag, receivers drop, hot-plug missed
+#        - USB host controllers -> runtime suspend can miss a controller being plugged in
+#        - network cards        -> Wi-Fi/Ethernet stalls (Moonlight streaming, downloads)
+#        - HDMI/analog audio    -> a pop or clipped first sound every time audio starts
+#   3. Let controllers, keyboards and Bluetooth adapters wake the console from sleep.
+#   4. Start in the "balanced" power profile (games switch to "performance").
+#
+# Turn it all off with COUCH_POWER_TUNE=0 in /etc/couchos/couchos.conf.
+set -u
+SYS="${COUCH_SYSFS:-/sys}"
+QUICK=0; [[ "${1:-}" == --quick ]] && QUICK=1    # after resume: only the re-checks
+
+log() { echo "couch-tune: $*"; }
+put() { [[ -w "$1" ]] && echo "$2" > "$1" 2>/dev/null; return 0; }
+
+# shellcheck disable=SC1091
+[[ -f /etc/couchos/couchos.conf ]] && source /etc/couchos/couchos.conf
+[[ "${COUCH_POWER_TUNE:-1}" == 1 ]] || { log "disabled in couchos.conf"; exit 0; }
+
+if (( ! QUICK )) && command -v powertop >/dev/null; then
+  if powertop --auto-tune >/dev/null 2>&1; then log "PowerTOP auto-tune applied"; else log "PowerTOP auto-tune failed (continuing)"; fi
+fi
+
+# --- USB: never autosuspend; let input devices and Bluetooth wake the console
+usb_on=0; wake=0
+for d in "$SYS"/bus/usb/devices/*; do
+  [[ -f "$d/idVendor" ]] || continue                  # devices only, not interfaces
+  put "$d/power/control" on && ((usb_on++))
+  classes="$(cat "$d"/*:*/bInterfaceClass 2>/dev/null | tr '\n' ' ')"
+  vendor="$(cat "$d/idVendor" 2>/dev/null)"
+  # 03 = HID (controllers, keyboards, remotes), e0 = Bluetooth adapter,
+  # Microsoft's Xbox wireless adapter uses a vendor class (ff)
+  if [[ " $classes " == *" 03 "* || " $classes " == *" e0 "* || "$vendor" == 045e ]]; then
+    if [[ -f "$d/power/wakeup" ]]; then
+      put "$d/power/wakeup" enabled && ((wake++))
+    fi
+  fi
+done
+log "USB: $usb_on devices kept awake, $wake allowed to wake the console"
+
+# --- PCI: keep network cards and USB host controllers fully powered
+for p in "$SYS"/bus/pci/devices/*; do
+  cls="$(cat "$p/class" 2>/dev/null)"
+  case "$cls" in
+    0x02*|0x0c03*)
+      put "$p/power/control" on
+      [[ "$cls" == 0x0c03* ]] && put "$p/power/wakeup" enabled ;;   # host controller must pass wake-ups on
+  esac
+done
+
+# --- Audio: no codec power-saving (it pops/clips on HDMI and TVs)
+put "$SYS/module/snd_hda_intel/parameters/power_save" 0
+put "$SYS/module/snd_hda_intel/parameters/power_save_controller" N
+put "$SYS/module/snd_ac97_codec/parameters/power_save" 0
+
+# --- Default power profile
+if (( ! QUICK )) && command -v powerprofilesctl >/dev/null; then
+  powerprofilesctl set balanced 2>/dev/null && log "power profile: balanced"
+fi
+exit 0

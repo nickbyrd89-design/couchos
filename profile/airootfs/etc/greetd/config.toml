@@ -1,0 +1,13 @@
+[terminal]
+vt = 1
+
+# Boot straight into the console as the gamer user, no login prompt.
+[initial_session]
+command = "/usr/local/bin/couch-session"
+user = "gamer"
+
+# If the console session ever exits, fall back to a text login
+# that restarts it.
+[default_session]
+command = "agreety --cmd /usr/local/bin/couch-session"
+user = "greeter"

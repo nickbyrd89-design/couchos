@@ -1,0 +1,4 @@
+<?xml version="1.0"?>
+<string name="ROMDirectory" value="~/ROMs" />
+<bool name="ShowQuitMenu" value="true" />
+<bool name="SplashScreen" value="false" />
