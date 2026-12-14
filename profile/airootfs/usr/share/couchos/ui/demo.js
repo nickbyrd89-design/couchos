@@ -82,7 +82,7 @@
     audio: { volume: 60, muted: false, sinks: [
       { id: 46, name: "TV (HDMI)", default: true }, { id: 51, name: "Soundbar", default: false }, { id: 58, name: "Headphones", default: false },
     ] },
-    display: { connector: "HDMI-A-1", modes: ["3840x2160", "2560x1440", "1920x1080", "1280x720"], refreshes: [60, 75, 120, 144, 165],
+    display: { render: "auto", nvidia: true,  connector: "HDMI-A-1", modes: ["3840x2160", "2560x1440", "1920x1080", "1280x720"], refreshes: [60, 75, 120, 144, 165],
       res: "auto", refresh: "auto", hdr: false, vrr: true },
     tz: "America/Chicago", frontend: "foxhaven",
     pads: [

@@ -16,7 +16,7 @@ export STEAM_MULTIPLE_XWAYLANDS=1
 quick_fails=0
 while true; do
   # Start from a clean slate each time, so a setting removed in Settings really goes away
-  unset GAMESCOPE_ARGS COUCH_RES COUCH_REFRESH COUCH_HDR COUCH_VRR COUCH_COMPOSITOR
+  unset GAMESCOPE_ARGS COUCH_RES COUCH_REFRESH COUCH_HDR COUCH_VRR COUCH_COMPOSITOR COUCH_RENDER
   source /etc/couchos/couchos.conf
   # shellcheck disable=SC1091
   [[ -f "$HOME/.config/couchos/couchos.conf" ]] && source "$HOME/.config/couchos/couchos.conf"

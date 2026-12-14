@@ -534,7 +534,8 @@ def display_state() -> dict:
     return {"connector": connector, "modes": modes or ["3840x2160", "2560x1440", "1920x1080", "1280x720"],
             "refreshes": [60, 75, 120, 144, 165],
             "res": c.get("COUCH_RES", "auto"), "refresh": c.get("COUCH_REFRESH", "auto"),
-            "hdr": c.get("COUCH_HDR", "0") == "1", "vrr": c.get("COUCH_VRR", "0") == "1"}
+            "hdr": c.get("COUCH_HDR", "0") == "1", "vrr": c.get("COUCH_VRR", "0") == "1",
+            "render": c.get("COUCH_RENDER", "auto"), "nvidia": Path("/sys/module/nvidia_drm").is_dir()}
 
 
 def display_set(b: dict) -> tuple[int, dict]:
@@ -547,6 +548,10 @@ def display_set(b: dict) -> tuple[int, dict]:
         if b["refresh"] != "auto" and not str(b["refresh"]).isdigit():
             return 400, {"error": "bad refresh"}
         upd["COUCH_REFRESH"] = b["refresh"]
+    if "render" in b:
+        if b["render"] not in ("auto", "software", "safe", "gpu"):
+            return 400, {"error": "bad rendering mode"}
+        upd["COUCH_RENDER"] = b["render"]
     for key, conf in (("hdr", "COUCH_HDR"), ("vrr", "COUCH_VRR")):
         if key in b:
             upd[conf] = "1" if b[key] else "0"

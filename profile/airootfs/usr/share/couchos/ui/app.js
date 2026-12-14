@@ -490,6 +490,15 @@
         async (v) => { await api("/api/display", { refresh: v }); rerenderPane(); }, { focusValue: String(d.refresh) }));
       h += row("hdr", "HDR", onOff(d.hdr), async () => { await api("/api/display", { hdr: !d.hdr }); rerenderPane(); }, { html: true, sub: "Only if your TV supports HDR" });
       h += row("vrr", "Variable refresh (VRR)", onOff(d.vrr), async () => { await api("/api/display", { vrr: !d.vrr }); rerenderPane(); }, { html: true, sub: "FreeSync / G-SYNC Compatible" });
+      const RENDER = { auto: d.nvidia ? "Auto (software on NVIDIA)" : "Auto (GPU)", software: "Software", safe: "GPU, safe mode", gpu: "GPU, fastest" };
+      h += row("render", "Menu rendering", RENDER[d.render] || d.render, () => choose("Menu rendering", [
+        { label: RENDER.auto, value: "auto" },
+        { label: "Software", value: "software", hint: "most reliable; menu only, games always use the GPU" },
+        { label: "GPU, safe mode", value: "safe", hint: "smoother menu; try this if Software feels slow" },
+        { label: "GPU, fastest", value: "gpu", hint: "fine on AMD and Intel; can show green blocks on NVIDIA" },
+      ], async (v) => { await api("/api/display", { render: v }); rerenderPane(); },
+        { focusValue: d.render, note: "How the Foxhaven menu itself is drawn. If you ever see blocks or garbage over the menu, pick Software. Applies when the interface restarts." }),
+        { sub: "Only the menu; games are unaffected" });
       h += row("apply", "Apply and restart interface", "", () => confirmThen("Restart the interface?", "Running games will close.", async () => {
         await api("/api/session/restart", {}); toast("Restarting…", 6000);
       }));

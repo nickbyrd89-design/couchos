@@ -54,13 +54,31 @@ if [[ "${COUCH_START_STEAM:-1}" == 1 ]] && command -v steam >/dev/null; then
   steam -silent >>"$LOGDIR/steam.log" 2>&1 &
 fi
 
+# How Chromium draws the menu (Settings → Display → Menu rendering; games are never affected).
+# Chromium's GPU drawing on NVIDIA under gamescope can come out as blocks of green garbage, so
+# "auto" draws the menu in software on NVIDIA and on the GPU everywhere else.
+render_flags() {
+  local mode="${COUCH_RENDER:-auto}"
+  if [[ "$mode" == auto ]]; then
+    if [[ -d /sys/module/nvidia_drm ]]; then mode=software; else mode=gpu; fi
+  fi
+  echo "$(date '+%F %T') menu rendering: ${COUCH_RENDER:-auto} -> $mode" >>"$LOGDIR/session.log"
+  case "$mode" in
+    gpu)      echo "--enable-gpu-rasterization" ;;
+    safe)     echo "--disable-gpu-rasterization --disable-zero-copy --disable-native-gpu-memory-buffers --disable-gpu-memory-buffer-video-frames --use-angle=gl --disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE" ;;
+    software) echo "--disable-gpu --disable-gpu-compositing --disable-gpu-rasterization" ;;
+  esac
+}
+
 # Foxhaven front end: Chromium in kiosk mode, talking to couch-ui
 foxhaven() {
+  local rf
+  read -r -a rf <<<"$(render_flags)"
   chromium --kiosk --app=http://127.0.0.1:7777/ \
     --user-data-dir="$HOME/.local/state/couchos/chromium" \
     --ozone-platform=x11 --no-first-run --noerrdialogs --disable-infobars \
     --disable-session-crashed-bubble --disable-features=Translate,MediaRouter \
-    --autoplay-policy=no-user-gesture-required --enable-gpu-rasterization \
+    --autoplay-policy=no-user-gesture-required "${rf[@]}" \
     --password-store=basic --check-for-update-interval=31536000
 }
 
