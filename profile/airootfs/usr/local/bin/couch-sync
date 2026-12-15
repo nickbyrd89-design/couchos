@@ -330,10 +330,10 @@ def builtin_apps() -> list[Game]:
     apps = [
         ("Firefox", "firefox", "web", "Browse and download (mouse and keyboard)", True),
         ("Files", "thunar \"$HOME\"", "folder", "Downloads, Programs, USB drives", True),
-        ("Discord", "discord", "chat", "Voice and chat", True),
+        ("Discord", "discord $(couch-render flags)", "chat", "Voice and chat", True),
         ("Moonlight", "moonlight", "stream", "Stream from another PC"),
         ("Steam Big Picture", "steam steam://open/bigpicture", "store", "Store, friends, downloads"),
-        ("Heroic", "heroic || flatpak run com.heroicgameslauncher.hgl", "store", "Epic, GOG and Amazon sign-in"),
+        ("Heroic", "heroic $(couch-render flags) || flatpak run com.heroicgameslauncher.hgl $(couch-render flags)", "store", "Epic, GOG and Amazon sign-in", True),
         ("Lutris", "lutris", "controller", "Other launchers"),
         ("RetroArch", "retroarch", "retro", "Emulator settings"),
     ]

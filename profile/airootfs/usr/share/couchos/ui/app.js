@@ -21,7 +21,7 @@
     syncing: false,
     inputLockUntil: 0,
     scale: 1,
-    cat: "network",
+    cat: "accounts",
     pads: [],             // controllers known to the console (connected and remembered)
     names: [],            // player names for slots 1-8
     padOrder: true,
@@ -45,7 +45,7 @@
   };
   const TABS = [["library", "LIBRARY"], ["games", "GAMES"], ["media", "APPS"], ["settings", "SETTINGS"]];
   const CATS = [
-    ["network", "Network", "wifi"], ["bluetooth", "Bluetooth", "bluetooth"], ["audio", "Audio", "media"],
+    ["accounts", "Accounts", "user"], ["network", "Network", "wifi"], ["bluetooth", "Bluetooth", "bluetooth"], ["audio", "Audio", "media"],
     ["display", "Display", "display"], ["controllers", "Controllers", "controller"], ["library", "Library", "library"],
     ["system", "System", "info"], ["backups", "Backups", "shield"], ["power", "Power", "power"],
   ];
@@ -283,7 +283,9 @@
         ${(last.hero || last.header) ? `<div class="art" style='${bg(last.hero || last.header)}'></div>` : `<div class="art mono">${esc(monogram(last.title))}</div>`}`;
     } else {
       np.dataset.action = "nav"; np.dataset.arg = "library";
-      np.innerHTML = `<div><h3>Nothing yet</h3><p>Choose a story to begin</p></div><div></div>`;
+      np.innerHTML = S.games.length
+        ? `<div><h3>Nothing yet</h3><p>Choose a story to begin</p></div><div></div>`
+        : `<div><h3>No games yet</h3><p>Sign in to your stores: Settings → Accounts</p></div><div></div>`;
     }
 
     const qr = rec.slice(1, 4);
@@ -324,7 +326,9 @@
         ${g.favorite ? `<div class="fav">♥</div>` : ""}
       </div>`).join("");
     $("#libEmpty").hidden = list.length > 0;
-    $("#libEmpty").textContent = S.query ? `Nothing matches “${S.query}”.` : "No games here yet. Install some, then choose Settings → Library → Refresh.";
+    $("#libEmpty").textContent = S.query ? `Nothing matches “${S.query}”.`
+      : S.games.length ? "No games here yet. Install some, then choose Settings → Library → Refresh."
+      : "No games yet. Sign in to Steam, Epic, GOG or Amazon in Settings → Accounts, and your games appear here.";
     $("#grid").style.transform = "translateY(0)";
   }
 
@@ -563,6 +567,24 @@
       return h;
     },
 
+    async accounts() {
+      const a = await api("/api/accounts");
+      let h = `<h3>STORE ACCOUNTS</h3>`;
+      h += `<div class="note">Sign in once and your games show up in the Library by themselves. Sign-in pages are easiest with a keyboard; you only do this once.</div>`;
+      const steamApp = S.apps.find((x) => x.id === "app-steam-big-picture");
+      const heroicApp = S.apps.find((x) => x.id === "app-heroic");
+      h += row("steam", "Steam", a.steam.signedIn ? `Signed in${a.steam.name ? " as " + a.steam.name : ""}` : "Not signed in",
+        steamApp ? () => openStore("steam", a.steam.signedIn) : null,
+        { sub: steamApp ? (a.steam.signedIn ? "Opens Steam to switch accounts, shop or manage downloads" : "Opens Steam's sign-in") : "Steam isn't installed" });
+      const heroicRow = (key, name, st) => row(key, name, st.signedIn ? `Signed in${st.name ? " as " + st.name : ""}` : "Not signed in",
+        heroicApp ? () => openStore(key, st.signedIn) : null,
+        { sub: heroicApp ? "Through Heroic" : "Heroic isn't installed" });
+      h += heroicRow("epic", "Epic Games", a.epic);
+      h += heroicRow("gog", "GOG", a.gog);
+      h += heroicRow("amazon", "Amazon Games", a.amazon);
+      h += `<div class="note">Back in Foxhaven, choose Settings → Library → Refresh if new games don't appear straight away.</div>`;
+      return h;
+    },
     async system() {
       const s = await api("/api/system");
       let h = `<h3>SYSTEM</h3>`;
@@ -760,7 +782,7 @@
     choose("Region", regions.map((r) => ({ label: r.replace(/_/g, " "), value: r })), (region) => {
       const cities = zones.filter((z) => z.startsWith(region + "/"));
       choose(region.replace(/_/g, " "), cities.map((z) => ({ label: z.slice(region.length + 1).replace(/_/g, " "), value: z })), async (tz) => {
-        if (onPick) return onPick(tz);
+        if (typeof onPick === "function") return onPick(tz);
         try { await api("/api/timezone", { tz }); toast(`Time zone set to ${tz}.`); } catch (e) { toast(e.message, 5000); }
         rerenderPane();
       });
@@ -827,6 +849,23 @@
     tick();
   }
 
+  // ------------------------------------------------------------------ store sign-in
+  function openStore(which, signedIn) {
+    const steam = which === "steam";
+    const name = { steam: "Steam", epic: "Epic Games", gog: "GOG", amazon: "Amazon Games" }[which];
+    const how = steam
+      ? (signedIn
+        ? "Steam opens in Big Picture mode. Your Steam games are already in the Library."
+        : "Steam opens in Big Picture mode. Sign in by scanning the QR code with the Steam app on your phone, or type your account name and password. The first start downloads a Steam update, which takes a few minutes.")
+      : (signedIn
+        ? `Heroic opens. Your ${name} games are already in the Library; install more from Heroic's Library page.`
+        : `Heroic opens. Choose Manage Accounts in its left-hand menu, then log in to ${name}. Its sign-in page needs a mouse and keyboard.`);
+    choose(signedIn ? `Open ${steam ? "Steam" : "Heroic"}` : `Sign in to ${name}`, [
+      { label: `Open ${steam ? "Steam" : "Heroic"}`, value: "go" }, { label: "Cancel", value: null }],
+      () => launch(steam ? "app-steam-big-picture" : "app-heroic"),
+      { note: how + " To come back, hold the Guide button (or press Ctrl+Q in Heroic)." });
+  }
+
   // ------------------------------------------------------------------ install from the live USB
   async function installWizard() {
     let info;
@@ -846,13 +885,13 @@
     choose("Install CouchOS to…", opts, (d) => {
       if (!d.ok) return toast(d.reason, 5000);
       const plan = { disk: d, backupGb: 20, tz: info.timezone };
-      pickBackup(plan);
+      pickInstallBackup(plan);
     }, { note: usable.length
       ? "Pick the drive the console will start from. The whole drive is used: everything on it is erased."
       : "No drive can take CouchOS: it needs one of at least 40 GB that isn't the USB stick." });
   }
 
-  function pickBackup(plan) {
+  function pickInstallBackup(plan) {
     choose("Space for system backups", [10, 20, 30, 50].map((gb) => ({ label: `${gb} GB`, value: gb,
       hint: gb === 20 ? "recommended: keeps at least two working versions" : gb === 10 ? "tight: fewer older versions" : "" })),
       (gb) => { plan.backupGb = gb; pickInstallTz(plan); },
@@ -1503,13 +1542,19 @@
     await pollStatus(); setInterval(pollStatus, 2000);
     await pollPlayers(); setInterval(() => { if (topModal() !== "playersScreen") pollPlayers(); }, 2500);
     // A gentle nudge when updates are waiting (checked in the background; never installed automatically)
+    // Gentle nudges wait until no window (keyboard, chooser, progress) is open, so they never
+    // cover a message the person is reading
+    const nudge = (text, ms) => {
+      if (topModal() || $("#toast").classList.contains("show")) return setTimeout(() => nudge(text, ms), 15000);
+      toast(text, ms);
+    };
     // Running from the USB stick: point at the installer once
     setTimeout(async () => {
-      try { if ((await api("/api/system")).live) toast("Running from the USB stick. To install: Settings → System → Install CouchOS to a drive", 8000); } catch { /* fine */ }
+      try { if ((await api("/api/system")).live) nudge("Running from the USB stick. To install: Settings → System → Install CouchOS to a drive", 8000); } catch { /* fine */ }
     }, 3000);
     setTimeout(async () => {
       try { S.updates = await api("/api/updates"); } catch { return; }
-      if (S.updates && S.updates.count) toast(`${S.updates.count} system updates available · Settings → System`, 5000);
+      if (S.updates && S.updates.count) nudge(`${S.updates.count} system updates available · Settings → System`, 5000);
     }, 8000);
     embers();
     requestAnimationFrame(pollPads);

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# couch-render [mode|flags]: how Chromium-based programs draw (the Foxhaven menu, Heroic, Discord).
+# Chromium's GPU drawing under gamescope on NVIDIA can come out as blocks of green garbage, so
+# "auto" means software drawing on NVIDIA and GPU drawing everywhere else. Games never use this.
+# The choice lives in ~/.config/couchos/couchos.conf as COUCH_RENDER (Settings → Display).
+set -uo pipefail
+CONF="${COUCH_USER_CONF:-$HOME/.config/couchos/couchos.conf}"
+mode="$(sed -n 's/^COUCH_RENDER=["'\'']\{0,1\}\([a-z]*\).*/\1/p' "$CONF" 2>/dev/null | tail -1)"
+case "$mode" in software|safe|gpu) ;; *) mode=auto ;; esac
+if [[ "$mode" == auto ]]; then
+  if [[ -d "${COUCH_NVIDIA_MARK:-/sys/module/nvidia_drm}" ]]; then mode=software; else mode=gpu; fi
+fi
+case "${1:-flags}" in
+  mode) echo "$mode" ;;
+  flags)
+    case "$mode" in
+      gpu)      echo "--enable-gpu-rasterization" ;;
+      safe)     echo "--disable-gpu-rasterization --disable-zero-copy --disable-native-gpu-memory-buffers --disable-gpu-memory-buffer-video-frames --use-angle=gl --disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE" ;;
+      software) echo "--disable-gpu --disable-gpu-compositing --disable-gpu-rasterization" ;;
+    esac ;;
+  *) echo "usage: couch-render [mode|flags]" >&2; exit 2 ;;
+esac

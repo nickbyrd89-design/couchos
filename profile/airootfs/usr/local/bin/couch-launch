@@ -34,6 +34,10 @@ wait_for_steam_game() {
   while pgrep -f "AppId=${appid}( |$)" >/dev/null; do sleep 2; done
 }
 
+# Chromium-based programs (Heroic, Discord) draw the same way as the Foxhaven menu:
+# software on NVIDIA unless Settings → Display → Menu rendering says otherwise
+render_flags() { /usr/local/bin/couch-render flags 2>/dev/null; }
+
 # Desktop programs (Firefox, the file manager, downloaded tools) talk X11 through
 # gamescope's XWayland; gamescope's own Wayland socket isn't a desktop.
 desktop_env() {
@@ -87,7 +91,8 @@ case "${S[TYPE]:-}" in
     H="$(heroic_cmd)"
     [[ -z "$H" ]] && { echo "Heroic not installed" >>"$LOG"; exit 1; }
     # shellcheck disable=SC2086
-    $H --no-gui --no-sandbox "heroic://launch?appName=${S[ID]}&runner=${S[RUNNER]}" >>"$LOG" 2>&1
+    read -r -a RF <<<"$(render_flags)"
+    $H --no-gui --no-sandbox "${RF[@]}" "heroic://launch?appName=${S[ID]}&runner=${S[RUNNER]}" >>"$LOG" 2>&1
     ;;
   lutris)
     lutris "lutris:rungameid/${S[ID]}" >>"$LOG" 2>&1

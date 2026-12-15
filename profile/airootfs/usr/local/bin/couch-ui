@@ -13,6 +13,9 @@ Settings
   GET  /api/system  /api/timezones  /api/update
   POST /api/timezone {tz}  /api/update  /api/frontend {name}  /api/session/restart  /api/power {action}
 
+Store accounts
+  GET  /api/accounts   (signed in to Steam / Epic / GOG / Amazon?)
+
 Install from the live USB
   GET  /api/install/disks  /api/install/job      POST /api/install {disk, backupGb, tz, password}
 
@@ -732,6 +735,47 @@ def update_state() -> dict:
             "needsReboot": bool(lu.get("needsReboot")) and not running_now, "changed": lu.get("changed", 0)}
 
 
+# ---------------------------------------------------------------- store accounts ----
+def _first(*paths: Path) -> Path | None:
+    return next((p for p in paths if p.is_file() and p.stat().st_size > 2), None)
+
+
+def accounts_state() -> dict:
+    """Which stores are signed in. Steam: loginusers.vdf; Epic/GOG/Amazon: Heroic's tool configs."""
+    steam_user = ""
+    for root in (HOME / ".local/share/Steam", HOME / ".steam/steam", HOME / ".var/app/com.valvesoftware.Steam/.local/share/Steam"):
+        f = root / "config/loginusers.vdf"
+        try:
+            txt = f.read_text(errors="replace")
+        except OSError:
+            continue
+        users = re.findall(r'"PersonaName"\s+"([^"]*)"(?:(?!"\d{17}").)*?"(?:MostRecent|mostrecent)"\s+"(\d)"', txt, re.S)
+        if users:
+            steam_user = next((n for n, r in users if r == "1"), users[0][0])
+            break
+        names = re.findall(r'"PersonaName"\s+"([^"]*)"', txt)
+        if names:
+            steam_user = names[0]
+            break
+    heroic = [HOME / ".config/heroic", HOME / ".var/app/com.heroicgameslauncher.hgl/config/heroic"]
+    epic = _first(*[h / "legendaryConfig/legendary/user.json" for h in heroic], HOME / ".config/legendary/user.json")
+    epic_name = ""
+    if epic:
+        try:
+            epic_name = json.loads(epic.read_text()).get("displayName", "")
+        except (OSError, ValueError, AttributeError):
+            epic_name = ""
+    gog = _first(*[h / "gog_store/auth.json" for h in heroic])
+    amazon = _first(*[h / "nile_config/nile/user.json" for h in heroic])
+    return {
+        "steam": {"installed": shutil.which("steam") is not None, "signedIn": bool(steam_user), "name": steam_user},
+        "heroic": {"installed": bool(shutil.which("heroic")) or any(h.parent.parent.exists() for h in heroic[1:])},
+        "epic": {"signedIn": bool(epic), "name": epic_name},
+        "gog": {"signedIn": bool(gog)},
+        "amazon": {"signedIn": bool(amazon)},
+    }
+
+
 # ------------------------------------------------------- install from the live USB ----
 INSTALL_LOG = Path(os.environ.get("COUCH_INSTALL_LOG", "/var/log/couchos-install.log"))
 MIN_DISK = 40 * 1024 ** 3
@@ -1369,6 +1413,7 @@ class H(BaseHTTPRequestHandler):
             "/api/system": lambda: system_info(),
             "/api/timezones": lambda: {"zones": timezones()},
             "/api/install/disks": lambda: install_disks(),
+            "/api/accounts": lambda: accounts_state(),
             "/api/install/job": lambda: install_state(),
             "/api/update": lambda: update_state(),
             "/api/updates": lambda: check_updates(False),

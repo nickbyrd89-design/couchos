@@ -189,6 +189,7 @@ file_permissions+=(
   ["/usr/local/bin/couch-health"]="0:0:755"
   ["/usr/local/bin/couch-add"]="0:0:755"
   ["/usr/local/bin/couch-firstboot"]="0:0:755"
+  ["/usr/local/bin/couch-render"]="0:0:755"
   ["/usr/lib/systemd/system-sleep/couchos"]="0:0:755"
   ["/etc/sudoers.d/couchos"]="0:0:440"
   ["/usr/lib/couchos/pads.py"]="0:0:644"

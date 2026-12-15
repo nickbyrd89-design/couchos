@@ -101,6 +101,7 @@
     chat: '<path d="M8 10 H40 V31 H22 L13 39 V31 H8 Z"/><circle cx="17" cy="21" r="1.5"/><circle cx="24" cy="21" r="1.5"/><circle cx="31" cy="21" r="1.5"/>',
     windows: '<path d="M7 11 L22 9 V23 H7 Z"/><path d="M26 8.5 L41 6.5 V23 H26 Z"/><path d="M7 27 H22 V39 L7 37 Z"/><path d="M26 27 H41 V41.5 L26 39.5 Z"/>',
     apps: '<rect x="8" y="8" width="13" height="13" rx="2"/><rect x="27" y="8" width="13" height="13" rx="2"/><rect x="8" y="27" width="13" height="13" rx="2"/><rect x="27" y="27" width="13" height="13" rx="2"/>',
+    user: '<circle cx="24" cy="17" r="8"/><path d="M8 41 C9 31 16 27 24 27 C32 27 39 31 40 41"/>',
     plus: '<circle cx="24" cy="24" r="18"/><path d="M24 15 V33 M15 24 H33"/>',
     refresh: '<path d="M39 22 A15 15 0 1 0 36 33"/><path d="M40 12 V22 H30"/>',
     display: '<rect x="5" y="9" width="38" height="24" rx="2"/><path d="M18 41 H30 M24 33 V41"/>',

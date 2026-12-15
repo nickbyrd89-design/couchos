@@ -383,6 +383,20 @@ your own game files through a file dialog, so point it at wherever you copied th
 drive works). They're heavy: about 60 GB free, Vulkan 1.3 with mesh shaders (an RTX 2060 has
 them), 16 GB RAM.
 
+### Signing in to your stores
+
+**Settings → Accounts** (the first page of Settings) shows whether Steam, Epic Games, GOG and
+Amazon Games are signed in, and opens the right place to sign in:
+
+- **Steam** opens Big Picture. Scan the QR code with the Steam app on your phone, or type your
+  account name and password. The first start downloads a Steam update (a few minutes).
+- **Epic, GOG, Amazon** open Heroic: *Manage Accounts* in its left-hand menu, then log in. Those
+  sign-in pages need a mouse and keyboard; it's a one-time job.
+
+Hold the Guide button to come back (Ctrl+Q also closes Heroic). Games appear in the Library by
+themselves; Settings → Library → Refresh if one is missing. An empty Library or home screen
+points here too.
+
 ### Settings (all controller-driven)
 
 | Section | What you can do | Under the hood |
@@ -393,6 +407,7 @@ them), 16 GB RAM.
 | Display | Resolution (from the TV's real modes), refresh rate, HDR, VRR, apply | Saved to `~/.config/couchos/couchos.conf`; gamescope restarts with them |
 | Controllers | Who's playing, per-controller player number, names, rumble-to-find, order on/off | `pads.py` (evdev + uinput) |
 | System | System update with live log, time zone, restart interface, version/GPU/driver/IP/storage | `sudo couch-admin` (see Security) |
+| Accounts | Steam / Epic / GOG / Amazon sign-in status, opens Steam or Heroic to sign in | `/api/accounts` |
 | Library | Refresh, front end, ROM folder, **your programs** (add, rename, Library/Apps, cover picture, remove), Discord | `couch-sync`, `/api/custom` |
 | Backups | Backup space, weekly on/off, back up now, restore / pin / delete each backup | `sudo couch-admin backup` → `couch-backup` |
 | Power | Sleep, restart, shut down | `systemctl` |

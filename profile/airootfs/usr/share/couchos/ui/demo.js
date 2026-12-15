@@ -142,7 +142,7 @@
         { id: "app-files", title: "Files", icon: "folder", blurb: "Downloads, Programs, USB drives" },
         ...(st.discord ? [{ id: "app-discord", title: "Discord", icon: "chat", blurb: "Voice and chat" }] : []),
         { id: "app-moonlight", title: "Moonlight", icon: "stream", blurb: "Stream from another PC" },
-        { id: "app-bigpicture", title: "Steam Big Picture", icon: "store", blurb: "Store, friends, downloads" },
+        { id: "app-steam-big-picture", title: "Steam Big Picture", icon: "store", blurb: "Store, friends, downloads" },
         { id: "app-heroic", title: "Heroic", icon: "store", blurb: "Epic, GOG and Amazon sign-in" },
         { id: "app-retroarch", title: "RetroArch", icon: "retro", blurb: "Emulator settings" },
         ...st.custom.filter((e) => e.kind === "app").map((e) => ({ id: e.id, title: e.title, icon: e.run === "windows" ? "windows" : "apps", blurb: RUNL[e.run], custom: true }))] };
@@ -271,6 +271,8 @@
       case "/api/apps/discord":
         if (b.install) { st.update = { running: true, rc: null, log: [], step: 0, discord: true }; return { ok: true }; }
         st.discord = false; return { ok: true };
+      case "/api/accounts": return { steam: { installed: true, signedIn: true, name: "Crimson Kit" }, heroic: { installed: true },
+        epic: { signedIn: true, name: "NickB" }, gog: { signedIn: false }, amazon: { signedIn: false } };
       case "/api/install/disks": return { live: true, online: true, timezone: "America/Chicago", disks: [
         { path: "/dev/nvme0n1", model: "Samsung SSD 980 1TB", sizeGB: 932, tran: "NVME", removable: false, fs: ["ntfs", "vfat"], labels: [], windows: true, ok: true, reason: "" },
         { path: "/dev/sdb", model: "Crucial MX500", sizeGB: 466, tran: "SATA", removable: false, fs: [], labels: [], windows: false, ok: true, reason: "" },
